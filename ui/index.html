@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ぽやしみゅとらっく デスクトップモニター</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>ぽやしみゅとらっく</h1>
+      <span class="subtitle">デスクトップモニター &amp; シミュレーター</span>
+    </div>
+    <div class="status-strip">
+      <div class="source-switch" role="group" aria-label="表示ソース">
+        <button type="button" class="seg-btn active" data-source="auto">自動</button>
+        <button type="button" class="seg-btn" data-source="live">実機</button>
+        <button type="button" class="seg-btn" data-source="simulator">シミュレーター</button>
+      </div>
+      <span id="badge-sse" class="badge badge-warn">SSE: 接続中</span>
+      <span id="badge-live" class="badge badge-muted">実機: 未接続</span>
+      <span id="badge-driver" class="badge badge-muted">ドライバー: 待機中</span>
+      <span id="badge-posture" class="badge badge-info">姿勢: ---</span>
+      <span id="badge-hz" class="badge badge-mono">0.0 Hz</span>
+      <span id="badge-recovery" class="badge badge-muted hidden">復帰補間 0%</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="main-column">
+      <article class="card viewer-card">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2>スケルトンビューア</h2>
+            <span id="viewer-source-label" class="pill">SOURCE: ---</span>
+          </div>
+          <div class="toolbar">
+            <div class="btn-group" id="view-mode-group">
+              <button type="button" class="tool-btn active" data-view="3d">3D 視点</button>
+              <button type="button" class="tool-btn" data-view="ortho">3面図</button>
+            </div>
+            <div class="btn-group" id="coord-mode-group">
+              <button type="button" class="tool-btn active" data-coord="bed">ベッド基準</button>
+              <button type="button" class="tool-btn" data-coord="world">ワールド基準</button>
+            </div>
+            <div class="btn-group" id="camera-presets">
+              <button type="button" class="tool-btn" data-preset="iso">斜め</button>
+              <button type="button" class="tool-btn" data-preset="top">上面</button>
+              <button type="button" class="tool-btn" data-preset="side">側面</button>
+              <button type="button" class="tool-btn" data-preset="front">正面</button>
+            </div>
+          </div>
+        </div>
+        <div class="viewer-options">
+          <label class="check-pill"><input type="checkbox" id="opt-axes" checked> トラッカー軸</label>
+          <label class="check-pill"><input type="checkbox" id="opt-hands" checked> コントローラー</label>
+          <label class="check-pill"><input type="checkbox" id="opt-debug" checked> pivot / hipBase</label>
+          <span class="legend">
+            <i class="dot dot-green"></i>体幹
+            <i class="dot dot-cyan"></i>左脚
+            <i class="dot dot-orange"></i>右脚
+            <i class="dot dot-amber"></i>pivot
+            <i class="dot dot-purple"></i>hipBase
+          </span>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="skeleton-canvas"></canvas>
+        </div>
+      </article>
+
+      <article class="card graphs-card">
+        <div class="card-header">
+          <h2>内部状態タイムライン</h2>
+          <div class="toolbar">
+            <button type="button" class="tool-btn" id="btn-graph-pause">グラフ一時停止</button>
+            <button type="button" class="tool-btn" id="btn-graph-clear">クリア</button>
+          </div>
+        </div>
+        <div class="graphs-grid">
+          <div class="graph-box">
+            <div class="graph-title">Roll 角度 (deg) <span class="graph-legend"><i class="sw sw-amber"></i>head <i class="sw sw-green"></i>body <i class="sw sw-cyan"></i>knee <i class="sw sw-purple"></i>ankle</span></div>
+            <canvas id="graph-roll" class="graph-canvas"></canvas>
+          </div>
+          <div class="graph-box">
+            <div class="graph-title">長座 &amp; 寝返り証拠 <span class="graph-legend"><i class="sw sw-cyan"></i>h (高さ) <i class="sw sw-green"></i>sit <i class="sw sw-orange"></i>evidence/0.22</span></div>
+            <canvas id="graph-sit" class="graph-canvas"></canvas>
+          </div>
+          <div class="graph-box">
+            <div class="graph-title">横移動 &amp; 閾値 (m) <span class="graph-legend"><i class="sw sw-cyan"></i>x - anchor <i class="sw sw-amber"></i>±minShift</span></div>
+            <canvas id="graph-shift" class="graph-canvas"></canvas>
+          </div>
+        </div>
+      </article>
+
+      <article class="card diag-card">
+        <div class="card-header">
+          <h2>Solver 診断・関節座標・統計</h2>
+        </div>
+        <div class="diag-grid">
+          <div class="diag-section">
+            <h3>Solver 内部変数</h3>
+            <dl id="diag-solver" class="kv-grid"></dl>
+          </div>
+          <div class="diag-section">
+            <h3>関節位置 (表示座標系, m)</h3>
+            <div id="diag-joints" class="joints-table"></div>
+          </div>
+          <div class="diag-section">
+            <h3>通信・ステップ統計</h3>
+            <dl id="diag-counters" class="kv-grid"></dl>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <aside class="side-column">
+      <article class="card cal-card" id="cal-panel">
+        <div class="card-header">
+          <h2>トリガー式 FBT 較正</h2>
+          <span id="cal-state-badge" class="badge badge-muted">待機 (idle)</span>
+        </div>
+        <div id="cal-error" class="alert-error hidden"></div>
+        <div class="cal-actions">
+          <button type="button" class="primary-btn small" id="btn-cal-arm">1回許可 (Arm)</button>
+          <button type="button" class="tool-btn" id="btn-cal-cancel">キャンセル</button>
+          <button type="button" class="tool-btn" id="btn-cal-save-pose">現在姿勢を保存</button>
+          <button type="button" class="tool-btn" id="btn-cal-clear-pose">保存削除</button>
+          <button type="button" class="tool-btn" id="btn-cal-sim-log">ログ模擬</button>
+        </div>
+        <div class="trigger-meters">
+          <div class="trigger-row">
+            <span class="trigger-label">左トリガー</span>
+            <div class="trigger-bar-wrap">
+              <div id="trig-left-bar" class="trigger-bar"></div>
+              <div id="trig-left-thresh" class="trigger-thresh"></div>
+            </div>
+            <span id="trig-left-flags" class="mono-val trig-flags">0.00</span>
+          </div>
+          <div class="trigger-row">
+            <span class="trigger-label">右トリガー</span>
+            <div class="trigger-bar-wrap">
+              <div id="trig-right-bar" class="trigger-bar"></div>
+              <div id="trig-right-thresh" class="trigger-thresh"></div>
+            </div>
+            <span id="trig-right-flags" class="mono-val trig-flags">0.00</span>
+          </div>
+        </div>
+        <dl id="cal-kv" class="kv-grid cal-kv"></dl>
+        <div id="cal-events" class="cal-events"></div>
+      </article>
+
+      <article class="card sim-card" id="simulator-panel">
+        <div class="card-header">
+          <h2>HMDなしシミュレーター</h2>
+          <div class="btn-group" id="sim-mode-group">
+            <button type="button" class="tool-btn active" data-sim-mode="scenario">シナリオ</button>
+            <button type="button" class="tool-btn" data-sim-mode="manual">手動入力</button>
+          </div>
+        </div>
+
+        <div id="sim-scenario-pane" class="sim-pane">
+          <label class="field-label" for="sim-scenario-select">プリセットシナリオ</label>
+          <select id="sim-scenario-select" class="input-select"></select>
+          <p id="sim-scenario-desc" class="field-desc"></p>
+
+          <div class="sim-transport">
+            <button type="button" class="primary-btn" id="sim-play-btn">一時停止</button>
+            <button type="button" class="tool-btn" id="sim-step-btn">+1F</button>
+            <button type="button" class="tool-btn" id="sim-reset-btn">最初へ</button>
+            <label class="check-pill"><input type="checkbox" id="sim-loop" checked> ループ</label>
+            <select id="sim-speed" class="input-select compact">
+              <option value="0.25">0.25x</option>
+              <option value="0.5">0.5x</option>
+              <option value="1" selected>1.0x</option>
+              <option value="2">2.0x</option>
+            </select>
+          </div>
+
+          <div class="seek-row">
+            <input type="range" id="sim-seek" min="0" max="24" step="0.05" value="0">
+            <span id="sim-time-label" class="mono-val">0.0s / 24.0s</span>
+          </div>
+        </div>
+
+        <div id="sim-manual-pane" class="sim-pane hidden">
+          <div class="quick-poses">
+            <button type="button" class="tool-btn" data-quick-pose="supine">仰向け</button>
+            <button type="button" class="tool-btn" data-quick-pose="left">左向き</button>
+            <button type="button" class="tool-btn" data-quick-pose="right">右向き</button>
+            <button type="button" class="tool-btn" data-quick-pose="sit">長座</button>
+          </div>
+          <div class="manual-controls">
+            <div class="slider-row">
+              <label>頭ロール角 <span id="val-man-angle" class="mono-val">0°</span></label>
+              <input type="range" id="man-angle" min="-110" max="110" step="1" value="0">
+            </div>
+            <div class="slider-row">
+              <label>頭横移動 X <span id="val-man-x" class="mono-val">0.00 m</span></label>
+              <input type="range" id="man-x" min="-0.40" max="0.40" step="0.005" value="0">
+            </div>
+            <div class="slider-row">
+              <label>頭高さ Y <span id="val-man-y" class="mono-val">0.18 m</span></label>
+              <input type="range" id="man-y" min="0.05" max="1.20" step="0.01" value="0.18">
+            </div>
+            <div class="slider-row">
+              <label>頭前後 Z <span id="val-man-z" class="mono-val">0.00 m</span></label>
+              <input type="range" id="man-z" min="-0.30" max="0.90" step="0.01" value="0">
+            </div>
+            <div class="slider-row">
+              <label>手支持シフト X <span id="val-man-handx" class="mono-val">0.00 m</span></label>
+              <input type="range" id="man-handx" min="-0.25" max="0.25" step="0.005" value="0">
+            </div>
+            <div class="manual-toggles">
+              <label class="check-pill"><input type="checkbox" id="man-neck-arc"> 首回りの弧</label>
+              <label class="check-pill"><input type="checkbox" id="man-left-hand" checked> 左手有効</label>
+              <label class="check-pill"><input type="checkbox" id="man-right-hand" checked> 右手有効</label>
+              <label class="check-pill danger-pill"><input type="checkbox" id="man-lost"> HMD追跡喪失</label>
+            </div>
+            <div class="sim-trigger-box">
+              <div class="field-label">トリガー模擬入力</div>
+              <div class="quick-poses">
+                <button type="button" class="tool-btn" data-quick-trig="release">離す</button>
+                <button type="button" class="tool-btn" data-quick-trig="touch">両手タッチ</button>
+                <button type="button" class="tool-btn" data-quick-trig="shallow">両手浅押し</button>
+                <button type="button" class="tool-btn" data-quick-trig="deep">両手深押し</button>
+              </div>
+              <div class="slider-row">
+                <label>左トリガー値 <span id="val-man-ltrig" class="mono-val">0.00</span></label>
+                <input type="range" id="man-ltrig" min="0" max="1" step="0.05" value="0">
+              </div>
+              <div class="slider-row">
+                <label>右トリガー値 <span id="val-man-rtrig" class="mono-val">0.00</span></label>
+                <input type="range" id="man-rtrig" min="0" max="1" step="0.05" value="0">
+              </div>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="card settings-card">
+        <div class="card-header">
+          <h2>設定 (スキーマ駆動)</h2>
+          <button type="button" class="tool-btn" id="btn-settings-reset-all">すべて初期化</button>
+        </div>
+        <p id="settings-path" class="settings-path"></p>
+        <div id="settings-error" class="alert-error hidden"></div>
+        <div id="settings-recal-bar" class="recal-bar hidden">
+          <span>再較正が必要な変更があります</span>
+          <div class="btn-group">
+            <button type="button" class="primary-btn small" id="btn-apply-recal">適用</button>
+            <button type="button" class="tool-btn" id="btn-discard-recal">戻す</button>
+          </div>
+        </div>
+        <div id="settings-container" class="settings-groups"></div>
+      </article>
+    </aside>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
