@@ -7,7 +7,7 @@ Linux の **Monado / WiVRn（OpenXR + VRChat OSC Trackers）** および **Steam
 
 ## 主な特徴
 
-- **Monado / WiVRn ネイティブ対応**：`XR_MND_headless` 拡張経由で OpenXR 姿勢を取得し、VRChat OSC Trackers（既定 `127.0.0.1:9000`）へ 5 トラッカー＋頭基準を送信（WayVR 等のスペースドラッグにもリセットせず追従）
+- **Monado / WiVRn 環境対応（OpenXR 入力 + VRChat OSC 出力）**：`XR_MND_headless` 拡張経由で OpenXR から HMD・左右コントローラー姿勢を取得し、VRChat OSC Trackers（既定 `127.0.0.1:9000`）へ 5 トラッカー＋頭基準を送信（Monado 仮想トラッカーデバイスとしてのネイティブ出力ではなく VRChat OSC 出力方式。WayVR 等のスペースドラッグにもリセットせず追従）
 - **VRChat「Calibrate FBT」同時較正ワークフロー**：VRChat ログと連動して自動で T ポーズへ切り替え、長座で両腕を足側へ伸ばして両トリガーを引くだけで VRChat の FBT 較正とベッド位置・向きの登録を同時に完了
 - **自然な寝姿勢・座位追従**：頭の傾きに連続連動する寝返り（`roll_mode = angle` / 従来の横移動判定 `shift` も切替可）、仰向け／横寝の接地補正、座位での左右の腰・胸の捻り、前屈時の腰・足固定
 - **デスクトップ Web UI & 内蔵シミュレーター**：HMD なしでブラウザ（`http://127.0.0.1:8765`）から 3D スケルトン確認・設定のライブ調整・シナリオ検証が可能
