@@ -111,6 +111,9 @@ HMDを被らずにブラウザ上で3Dスケルトン・3面図、Solver内部�
 
 通常プレイ中に誤発火しないよう、待機（Idle）中のトリガー操作は無視され、許可時点で既に押されているトリガーは一度離すまで開始しません。トリガー方式（`cal_trigger_mode`）、片手/両手（`cal_trigger_hands`）、浅押し閾値（`cal_trigger_threshold`）、解除猶予（`cal_release_grace_ms`）、VRChatログ保存先（`vrchat_log_dir`）はすべて `settings.json` およびデスクトップUIからライブ調整できます。
 
+> [!TIP]
+> VRChat ログ監視による自動 T ポーズ切替〜確定検知（150 ms 孤立デバウンス）〜補間復帰の仕組みを他プロジェクトでも再利用できるようまとめた設計・実装ドキュメントは [docs/vrchat-auto-calibration-tpose.md](docs/vrchat-auto-calibration-tpose.md) を参照してください。
+
 ### 設定の管理と項目の追加
 
 設定は `$XDG_CONFIG_HOME/poyasimu-track/settings.json`（既定 `~/.config/poyasimu-track/settings.json`）に統合保存されます（`settings.json` が無い場合は従来の `body`・`bed`・`curl`・`hands`・`mode` ファイルから自動で引き継ぎます）。
