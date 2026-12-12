@@ -11,18 +11,8 @@ namespace {
     constexpr auto ackTimeout = 250ms;
     constexpr char clearMessage[] = "{\"version\":1,\"type\":\"clear\"}\n";
 
-    int connectViewer(const Endpoint& endpoint) {
-        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (fd < 0)
-            return -1;
-        ucred owner { };
-        socklen_t size = sizeof(owner);
-        if (connect(fd, reinterpret_cast<const sockaddr*>(&endpoint.addr), endpoint.length) == 0
-            && getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &owner, &size) == 0
-            && size == sizeof(owner) && owner.uid == geteuid())
-            return fd;
-        close(fd);
-        return -1;
+    SocketHandle connectViewer(const Endpoint& endpoint) {
+        return connectLocalStream(endpoint);
     }
 
     struct Bone {
@@ -70,26 +60,29 @@ namespace {
 }
 
 SkeletonOverlay::SkeletonOverlay()
+#ifdef _WIN32
+    : endpoint("xr-skeleton-overlay-v1") { }
+#else
     : endpoint("xr-skeleton-overlay-v1." + std::to_string(geteuid())) { }
+#endif
 
 SkeletonOverlay::~SkeletonOverlay() { disconnect(); }
 
 void SkeletonOverlay::disconnect() {
-    if (peer >= 0)
-        close(peer);
-    peer = -1;
+    closeSocket(peer);
     state = State::Frame;
 }
 
 void SkeletonOverlay::update(const Skeleton* body, Vec forward, uint64_t reference,
                              std::chrono::steady_clock::time_point now) {
-    if (peer >= 0) {
+    if (validSocket(peer)) {
         // Remember even a single lost sample while the previous frame awaits its ACK.
         if (!body && state == State::Frame)
             state = State::ClearPending;
         unsigned char ack;
-        ssize_t n = recv(peer, &ack, 1, 0);
-        if (now < ackBy && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+        ptrdiff_t n = socketRecv(peer, &ack, 1, true);
+        int err = n < 0 ? socketLastError() : 0;
+        if (now < ackBy && n < 0 && (isSocketWouldBlock(err) || isSocketInterrupted(err)))
             return;
         if (now >= ackBy || n != 1 || ack != 0x06) {
             disconnect();
@@ -99,11 +92,11 @@ void SkeletonOverlay::update(const Skeleton* body, Vec forward, uint64_t referen
         if (state == State::ClearSent)
             disconnect();
     }
-    if (peer < 0) {
+    if (!validSocket(peer)) {
         if (!body || now < retryAt)
             return;
         peer = connectViewer(endpoint);
-        if (peer < 0) {
+        if (!validSocket(peer)) {
             retryAt = now + retryDelay;
             return;
         }
@@ -111,7 +104,7 @@ void SkeletonOverlay::update(const Skeleton* body, Vec forward, uint64_t referen
     auto line = body && state != State::ClearPending ? frameMessage(*body, forward, reference)
                                                      : std::string(clearMessage);
     // Abandon a partial line with its connection so a slow viewer cannot hold up the tracker.
-    if (send(peer, line.data(), line.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(line.size())) {
+    if (socketSend(peer, line.data(), line.size(), true) != static_cast<ptrdiff_t>(line.size())) {
         disconnect();
         retryAt = now + retryDelay;
         return;

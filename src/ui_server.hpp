@@ -33,8 +33,13 @@ public:
 
 private:
     UiServerOptions options_;
-    int listenFd_ { -1 };
+    SocketHandle listenFd_ { kInvalidSocket };
+#ifdef _WIN32
+    SocketHandle wakeupRecv_ { kInvalidSocket };
+    SocketHandle wakeupSend_ { kInvalidSocket };
+#else
     int wakeupFds_[2] { -1, -1 };
+#endif
     uint16_t boundPort_ { 0 };
 
     void cleanup();

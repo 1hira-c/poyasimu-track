@@ -1,17 +1,12 @@
 #include "ui_server.hpp"
-#include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
-#include <netinet/in.h>
-#include <poll.h>
 #include <sstream>
 #include <stdexcept>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace poya;
@@ -27,21 +22,27 @@ void check(bool cond, const char* msg) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = fs::temp_directory_path() / ("poyasimu-ui-test-" + std::to_string(getpid()));
+        path = fs::temp_directory_path()
+            / ("poyasimu-ui-test-" + std::to_string(currentProcessId()));
         fs::remove_all(path);
         fs::create_directories(path);
     }
     ~TempDir() { fs::remove_all(path); }
 };
 
-int connectTcp(uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    check(fd >= 0, "create tcp socket");
+SocketHandle connectTcp(uint16_t port) {
+    ensureSocketsInitialized();
+#ifdef _WIN32
+    SocketHandle fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+    SocketHandle fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#endif
+    check(validSocket(fd), "create tcp socket");
     sockaddr_in addr { };
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     check(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1, "inet_pton");
-    check(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "connect tcp");
+    check(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "connect tcp");
     return fd;
 }
 
@@ -53,7 +54,7 @@ struct HttpResponse {
 
 HttpResponse httpRequest(uint16_t port, const std::string& method, const std::string& path,
                          const std::string& body = "", const std::string& extraHeaders = "") {
-    int fd = connectTcp(port);
+    SocketHandle fd = connectTcp(port);
     std::ostringstream req;
     req << method << ' ' << path << " HTTP/1.1\r\n"
         << "Host: 127.0.0.1:" << port << "\r\n";
@@ -66,7 +67,7 @@ HttpResponse httpRequest(uint16_t port, const std::string& method, const std::st
 
     size_t sent = 0;
     while (sent < rawReq.size()) {
-        ssize_t n = send(fd, rawReq.data() + sent, rawReq.size() - sent, MSG_NOSIGNAL);
+        ptrdiff_t n = socketSend(fd, rawReq.data() + sent, rawReq.size() - sent, false);
         check(n > 0, "send http request");
         sent += static_cast<size_t>(n);
     }
@@ -74,14 +75,14 @@ HttpResponse httpRequest(uint16_t port, const std::string& method, const std::st
     std::string rawResp;
     char buf[4096];
     while (true) {
-        pollfd pfd { fd, POLLIN, 0 };
-        check(poll(&pfd, 1, 2000) > 0, "poll http response");
-        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        PollFd pfd { fd, POLLIN, 0 };
+        check(socketPoll(&pfd, 1, 2000) > 0, "poll http response");
+        ptrdiff_t n = socketRecv(fd, buf, sizeof(buf), false);
         if (n <= 0)
             break;
         rawResp.append(buf, static_cast<size_t>(n));
     }
-    close(fd);
+    closeSocket(fd);
 
     auto sep = rawResp.find("\r\n\r\n");
     check(sep != std::string::npos, "http response headers");
@@ -95,7 +96,7 @@ HttpResponse httpRequest(uint16_t port, const std::string& method, const std::st
 }
 
 void testTelemetryIpc() {
-    Endpoint ep("poyasimu-track-tel-test." + std::to_string(getpid()));
+    Endpoint ep("poyasimu-track-tel-test." + std::to_string(currentProcessId()));
     TelemetryServer server(ep);
 
     bool builtWithoutClients = false;
@@ -117,8 +118,8 @@ void testTelemetryIpc() {
     server.publish([&] { return snapshotToJsonLine(snap); }, now);
 
     // Wait briefly until client readable
-    pollfd pfd { client.fd(), POLLIN, 0 };
-    check(poll(&pfd, 1, 500) > 0, "telemetry client readable");
+    PollFd pfd { client.fd(), POLLIN, 0 };
+    check(socketPoll(&pfd, 1, 500) > 0, "telemetry client readable");
     auto line = client.pollLatestLine();
     check(line.has_value(), "received telemetry line");
     JsonValue parsed = parseJson(*line);
@@ -144,7 +145,7 @@ void testTelemetryIpc() {
 
 void testUiServerEndToEnd() {
     TempDir tmp;
-    Endpoint telEp("poyasimu-track-ui-tel-test." + std::to_string(getpid()));
+    Endpoint telEp("poyasimu-track-ui-tel-test." + std::to_string(currentProcessId()));
 
     UiServer server(UiServerOptions { "127.0.0.1", 0, tmp.path, {}, telEp });
     server.start();
@@ -216,20 +217,20 @@ void testUiServerEndToEnd() {
           "state returns active simulator snapshot");
 
     // Verify SSE /api/stream delivers multiple data events
-    int sseFd = connectTcp(port);
+    SocketHandle sseFd = connectTcp(port);
     std::string sseReq = "GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port)
         + "\r\n\r\n";
-    check(send(sseFd, sseReq.data(), sseReq.size(), MSG_NOSIGNAL)
-              == static_cast<ssize_t>(sseReq.size()),
+    check(socketSend(sseFd, sseReq.data(), sseReq.size(), false)
+              == static_cast<ptrdiff_t>(sseReq.size()),
           "send SSE request");
     std::string sseData;
     auto sseDeadline = std::chrono::steady_clock::now() + 2s;
     int eventCount = 0;
     while (std::chrono::steady_clock::now() < sseDeadline && eventCount < 2) {
-        pollfd pfd { sseFd, POLLIN, 0 };
-        if (poll(&pfd, 1, 200) > 0) {
+        PollFd pfd { sseFd, POLLIN, 0 };
+        if (socketPoll(&pfd, 1, 200) > 0) {
             char chunk[8192];
-            ssize_t n = recv(sseFd, chunk, sizeof(chunk), 0);
+            ptrdiff_t n = socketRecv(sseFd, chunk, sizeof(chunk), false);
             if (n <= 0)
                 break;
             sseData.append(chunk, static_cast<size_t>(n));
@@ -247,7 +248,7 @@ void testUiServerEndToEnd() {
             }
         }
     }
-    close(sseFd);
+    closeSocket(sseFd);
     check(eventCount >= 2, "SSE stream delivered multiple events");
 
     // Verify live telemetry takeover in "auto" source mode

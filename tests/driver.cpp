@@ -1,10 +1,12 @@
 #include "wire.hpp"
-#include <dlfcn.h>
 #include <iostream>
 #include <openvr_driver.h>
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 using namespace vr;
 void expect(bool v, const char* message) {
     if (!v)
@@ -105,11 +107,20 @@ int main(int argc, char** argv) {
     try {
         if (argc != 2)
             return 2;
+#ifdef _WIN32
+        HMODULE library = LoadLibraryA(argv[1]);
+        if (!library)
+            throw std::runtime_error("LoadLibraryA failed (" + std::to_string(GetLastError()) + ")");
+        auto factory = reinterpret_cast<void* (*)(const char*, int*)>(
+            GetProcAddress(library, "HmdDriverFactory")
+        );
+#else
         void* library = dlopen(argv[1], RTLD_NOW);
         if (!library)
             throw std::runtime_error(dlerror());
         auto factory
             = reinterpret_cast<void* (*)(const char*, int*)>(dlsym(library, "HmdDriverFactory"));
+#endif
         int err { };
         expect(
             factory && !factory("missing", &err) && err == VRInitError_Init_InterfaceNotFound,
@@ -135,22 +146,18 @@ int main(int argc, char** argv) {
             );
             f.poses[i].p = { double(i + 1), .1, .5 };
         }
-        int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        poya::LocalDatagramClient client;
+        expect(client.open(), "open datagram client");
         poya::Endpoint endpoint;
         auto send = [&] {
+            const unsigned before = host.updates;
             f.sampleNs = poya::monotonicNs();
-            expect(
-                sendto(
-                    fd,
-                    &f,
-                    sizeof(f),
-                    0,
-                    reinterpret_cast<sockaddr*>(&endpoint.addr),
-                    endpoint.length
-                ) == sizeof(f),
-                "pose datagram"
-            );
-            provider->RunFrame();
+            expect(client.sendFrame(endpoint, f), "pose datagram");
+            for (int tries = 0; tries < 20 && host.updates == before; ++tries) {
+                provider->RunFrame();
+                if (host.updates == before)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         };
         send();
         expect(
@@ -170,9 +177,13 @@ int main(int argc, char** argv) {
         f.valid = 1;
         send();
         expect(host.last[1].deviceIsConnected && host.last[1].poseIsValid, "reconnected driver");
-        close(fd);
+        client.close();
         provider->Cleanup();
+#ifdef _WIN32
+        FreeLibrary(library);
+#else
         dlclose(library);
+#endif
         std::cout << "Five real driver devices activated, received poses, lost tracking and "
                      "reconnected.\n";
     } catch (const std::exception& e) {

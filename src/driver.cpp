@@ -63,7 +63,7 @@ public:
         next.vecPosition[0] = p.p.x;
         next.vecPosition[1] = p.p.y;
         next.vecPosition[2] = p.p.z;
-        next.poseIsValid = frame.valid;
+        next.poseIsValid = frame.valid != 0;
         next.deviceIsConnected = connected;
         next.result = frame.valid ? vr::TrackingResult_Running_OK
                                   : (connected ? vr::TrackingResult_Running_OutOfRange
@@ -105,11 +105,8 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
 public:
     vr::EVRInitError Init(vr::IVRDriverContext* context) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(context);
-        fd_ = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         poya::Endpoint endpoint;
-        int yes = 1;
-        if (fd_ < 0 || setsockopt(fd_, SOL_SOCKET, SO_PASSCRED, &yes, sizeof(yes))
-            || bind(fd_, reinterpret_cast<sockaddr*>(&endpoint.addr), endpoint.length)) {
+        if (!server_.bind(endpoint)) {
             Cleanup();
             return vr::VRInitError_Driver_Failed;
         }
@@ -127,9 +124,7 @@ public:
         return vr::VRInitError_None;
     }
     void Cleanup() override {
-        if (fd_ >= 0)
-            close(fd_);
-        fd_ = -1;
+        server_.close();
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
     const char* const* GetInterfaceVersions() override { return vr::k_InterfaceVersions; }
@@ -139,21 +134,10 @@ public:
         auto now = poya::monotonicNs();
         for (int i = 0; i < 64; ++i) {
             poya::Frame f { };
-            iovec io { &f, sizeof(f) };
-            alignas(cmsghdr) char control[CMSG_SPACE(sizeof(ucred))] { };
-            msghdr msg { };
-            msg.msg_iov = &io;
-            msg.msg_iovlen = 1;
-            msg.msg_control = control;
-            msg.msg_controllen = sizeof(control);
-            ssize_t n = recvmsg(fd_, &msg, MSG_DONTWAIT);
-            if (n < 0)
+            auto status = server_.recvFrame(f);
+            if (status == poya::RecvFrameResult::Empty)
                 break;
-            const auto* c = CMSG_FIRSTHDR(&msg);
-            if (n != sizeof(f) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || !c
-                || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_CREDENTIALS
-                || c->cmsg_len < CMSG_LEN(sizeof(ucred))
-                || reinterpret_cast<const ucred*>(CMSG_DATA(c))->uid != getuid())
+            if (status == poya::RecvFrameResult::Ignored)
                 continue;
             now = poya::monotonicNs();
             if (!poya::usable(f, now) || f.sampleNs <= last_)
@@ -173,14 +157,19 @@ public:
     void LeaveStandby() override { }
 
 private:
-    int fd_ = -1;
+    poya::LocalDatagramServer server_;
     bool live_ { };
     int64_t last_ { };
     std::array<Tracker, 5> trackers_ { };
 };
 Provider provider;
 }
-extern "C" __attribute__((visibility("default"))) void*
+#ifdef _WIN32
+#define POYA_DRIVER_EXPORT __declspec(dllexport)
+#else
+#define POYA_DRIVER_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" POYA_DRIVER_EXPORT void*
 HmdDriverFactory(const char* name, int* error) {
     if (std::strcmp(name, vr::IServerTrackedDeviceProvider_Version) == 0)
         return &provider;

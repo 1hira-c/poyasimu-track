@@ -1,15 +1,11 @@
 #include "osc.hpp"
-#include <arpa/inet.h>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <iostream>
-#include <netinet/in.h>
 #include <numbers>
-#include <poll.h>
 #include <stdexcept>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <thread>
 
 using namespace poya;
 
@@ -137,14 +133,20 @@ std::vector<uint8_t> encodeSingleFloatOsc(const std::string& addr, float val) {
 }
 
 void testOscUdpRoundTrip() {
+    ensureSocketsInitialized();
     // 1. Test VrchatOscSender -> local UDP receiver socket
-    int rxFd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    check(rxFd >= 0, "create udp rx socket");
+#ifdef _WIN32
+    SocketHandle rxFd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    check(validSocket(rxFd) && setNonBlocking(rxFd), "create udp rx socket");
+#else
+    SocketHandle rxFd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    check(validSocket(rxFd), "create udp rx socket");
+#endif
     sockaddr_in addr { };
     addr.sin_family = AF_INET;
     addr.sin_port = htons(0);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    check(bind(rxFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "bind udp rx");
+    check(::bind(rxFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "bind udp rx");
     socklen_t len = sizeof(addr);
     check(getsockname(rxFd, reinterpret_cast<sockaddr*>(&addr), &len) == 0, "getsockname");
     const uint16_t rxPort = ntohs(addr.sin_port);
@@ -160,10 +162,10 @@ void testOscUdpRoundTrip() {
     bool sawHeadPos = false, sawWaistPos = false, sawFoot5Rot = false;
     uint8_t buf[1024];
     for (int i = 0; i < 32; ++i) {
-        pollfd pfd { rxFd, POLLIN, 0 };
-        if (poll(&pfd, 1, 50) <= 0)
+        PollFd pfd { rxFd, POLLIN, 0 };
+        if (socketPoll(&pfd, 1, 50) <= 0)
             break;
-        ssize_t n = recv(rxFd, buf, sizeof(buf), 0);
+        ptrdiff_t n = socketRecv(rxFd, buf, sizeof(buf), true);
         if (n <= 0)
             break;
         auto msgs = decodeOscPacket(buf, static_cast<size_t>(n));
@@ -177,28 +179,36 @@ void testOscUdpRoundTrip() {
                 sawFoot5Rot = true;
         }
     }
-    close(rxFd);
+    closeSocket(rxFd);
     check(receivedCount == 12 && sawHeadPos && sawWaistPos && sawFoot5Rot,
           "all 12 OSC tracker messages (head + 5 trackers pos/rot) received");
 
     // 2. Test VrchatOscReceiver receiving GestureLeftWeight / GestureRightWeight
     // Bind on an ephemeral port using OS-assigned port by probing socket first
-    int probeFd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+#ifdef _WIN32
+    SocketHandle probeFd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+#else
+    SocketHandle probeFd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+#endif
     sockaddr_in probeAddr { };
     probeAddr.sin_family = AF_INET;
     probeAddr.sin_port = htons(0);
     inet_pton(AF_INET, "127.0.0.1", &probeAddr.sin_addr);
-    check(bind(probeFd, reinterpret_cast<sockaddr*>(&probeAddr), sizeof(probeAddr)) == 0,
+    check(::bind(probeFd, reinterpret_cast<sockaddr*>(&probeAddr), sizeof(probeAddr)) == 0,
           "probe bind");
     socklen_t plen = sizeof(probeAddr);
     getsockname(probeFd, reinterpret_cast<sockaddr*>(&probeAddr), &plen);
     const uint16_t testRecvPort = ntohs(probeAddr.sin_port);
-    close(probeFd);
+    closeSocket(probeFd);
 
     VrchatOscReceiver receiver;
     check(receiver.configure(testRecvPort), "configure OSC receiver");
 
-    int txFd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+#ifdef _WIN32
+    SocketHandle txFd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+#else
+    SocketHandle txFd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+#endif
     sockaddr_in dst { };
     dst.sin_family = AF_INET;
     dst.sin_port = htons(testRecvPort);
@@ -206,15 +216,24 @@ void testOscUdpRoundTrip() {
 
     auto pL = encodeSingleFloatOsc("/avatar/parameters/GestureLeftWeight", 0.35f);
     auto pR = encodeSingleFloatOsc("/avatar/parameters/GestureRightWeight", 0.85f);
-    check(sendto(txFd, pL.data(), pL.size(), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst))
-              == static_cast<ssize_t>(pL.size()),
+    check(::sendto(txFd, reinterpret_cast<const char*>(pL.data()), static_cast<int>(pL.size()), 0,
+                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst))
+              == static_cast<int>(pL.size()),
           "send GestureLeftWeight");
-    check(sendto(txFd, pR.data(), pR.size(), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst))
-              == static_cast<ssize_t>(pR.size()),
+    check(::sendto(txFd, reinterpret_cast<const char*>(pR.data()), static_cast<int>(pR.size()), 0,
+                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst))
+              == static_cast<int>(pR.size()),
           "send GestureRightWeight");
-    close(txFd);
+    closeSocket(txFd);
 
-    auto fb = receiver.poll(std::chrono::steady_clock::now());
+    OscGestureFallback fb { };
+    for (int i = 0; i < 20; ++i) {
+        fb = receiver.poll(std::chrono::steady_clock::now());
+        if (fb.active && std::abs(fb.leftWeight - 0.35f) < 1e-4
+            && std::abs(fb.rightWeight - 0.85f) < 1e-4)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     check(fb.active && fb.vrchatOscSeen && std::abs(fb.leftWeight - 0.35f) < 1e-4
               && std::abs(fb.rightWeight - 0.85f) < 1e-4,
           "VrchatOscReceiver decoded GestureLeft/RightWeight");

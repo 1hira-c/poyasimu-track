@@ -1,6 +1,7 @@
 #include "openxr_runtime.hpp"
 #include "osc.hpp"
 #include "overlay.hpp"
+#include "platform.hpp"
 #include "recovery.hpp"
 #include "telemetry.hpp"
 #include "ui_server.hpp"
@@ -10,7 +11,6 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -19,10 +19,7 @@
 #include <openvr.h>
 #include <sstream>
 #include <stdexcept>
-#include <sys/file.h>
-#include <sys/wait.h>
 #include <thread>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace poya;
@@ -32,6 +29,16 @@ namespace {
 
 volatile std::sig_atomic_t running = 1;
 void stop(int) { running = 0; }
+#ifdef _WIN32
+BOOL WINAPI consoleCtrlHandler(DWORD ctrlType) {
+    if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT
+        || ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_SHUTDOWN_EVENT) {
+        running = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 
 double number(const char* arg, double lo, double hi) {
     size_t end { };
@@ -59,30 +66,6 @@ RuntimeBackend parseBackendArg(std::string_view arg) {
     throw std::invalid_argument("Backend must be auto, openxr, or openvr");
 }
 
-void openUrlInBrowser(const std::string& url) {
-    pid_t pid = fork();
-    if (pid < 0)
-        return;
-    if (pid == 0) {
-        pid_t grandchild = fork();
-        if (grandchild == 0) {
-            int devNull = open("/dev/null", O_RDWR);
-            if (devNull >= 0) {
-                dup2(devNull, STDIN_FILENO);
-                dup2(devNull, STDOUT_FILENO);
-                dup2(devNull, STDERR_FILENO);
-                if (devNull > STDERR_FILENO)
-                    close(devNull);
-            }
-            execlp("xdg-open", "xdg-open", url.c_str(), nullptr);
-            _exit(127);
-        }
-        _exit(0);
-    }
-    int status = 0;
-    (void)waitpid(pid, &status, 0);
-}
-
 Vec col(const vr::HmdMatrix34_t& m, int c) { return { m.m[0][c], m.m[1][c], m.m[2][c] }; }
 Vec transform(const vr::HmdMatrix34_t& m, Vec v) {
     return col(m, 3) + col(m, 0) * v.x + col(m, 1) * v.y + col(m, 2) * v.z;
@@ -90,6 +73,16 @@ Vec transform(const vr::HmdMatrix34_t& m, Vec v) {
 Vec inverse(const vr::HmdMatrix34_t& m, Vec v) {
     Vec d = v - col(m, 3);
     return { dot(col(m, 0), d), dot(col(m, 1), d), dot(col(m, 2), d) };
+}
+bool validOriginMatrix(const vr::HmdMatrix34_t& m) {
+    for (int c = 0; c < 4; ++c) {
+        if (!finite(col(m, c)))
+            return false;
+    }
+    const Vec x = col(m, 0), y = col(m, 1), z = col(m, 2);
+    const double lx = length(x), ly = length(y), lz = length(z);
+    return lx > 0.5 && lx < 1.5 && ly > 0.5 && ly < 1.5 && lz > 0.5 && lz < 1.5
+        && dot(cross(x, y), z) > 0.5;
 }
 uint64_t openVrUniverse(vr::IVRSystem& sys) {
     return sys.GetUint64TrackedDeviceProperty(0, vr::Prop_CurrentUniverseId_Uint64);
@@ -108,6 +101,7 @@ public:
     virtual bool checkSpaceReset() = 0;
     virtual void acceptSpaceReset() = 0;
     virtual std::optional<SpaceShift> takeSpaceShift() { return std::nullopt; }
+    virtual void relocateFrame(Frame&, const SpaceShift&) const { }
     virtual uint64_t currentUniverse() const = 0;
     virtual RuntimeObservation sample(int handsMask, bool aligning, bool readTriggerHold,
                                       Clock::time_point now) = 0;
@@ -127,20 +121,18 @@ public:
         sys_ = vr::VR_Init(&err, vr::VRApplication_Background);
         if (err != vr::VRInitError_None)
             throw std::runtime_error(vr::VR_GetVRInitErrorAsEnglishDescription(err));
-        fd_ = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (fd_ < 0) {
+        if (!client_.open()) {
             vr::VR_Shutdown();
             throw std::runtime_error("Cannot create tracker socket");
         }
         origin_ = sys_->GetRawZeroPoseToStandingAbsoluteTrackingPose();
-        pendingOrigin_ = origin_;
+        originValid_ = validOriginMatrix(origin_);
         universe_ = openVrUniverse(*sys_);
         pendingUniverse_ = universe_;
     }
 
     ~OpenVrSession() override {
-        if (fd_ >= 0)
-            close(fd_);
+        client_.close();
         vr::VR_Shutdown();
     }
 
@@ -148,37 +140,38 @@ public:
     std::string outputTarget() const override { return "SteamVR driver"; }
 
     bool active() override {
-        spaceChanged_ = false;
+        hardSpaceReset_ = false;
         vr::VREvent_t ev;
         while (sys_->PollNextEvent(&ev, sizeof(ev))) {
             if (ev.eventType == vr::VREvent_Quit) {
                 sys_->AcknowledgeQuit_Exiting();
                 return false;
             }
-            if (ev.eventType == vr::VREvent_StandingZeroPoseReset
-                || ev.eventType == vr::VREvent_ChaperoneDataHasChanged
-                || ev.eventType == vr::VREvent_ChaperoneUniverseHasChanged
-                || ev.eventType == vr::VREvent_ChaperoneRoomSetupCommitted
-                || ((ev.eventType == vr::VREvent_TrackedDeviceActivated
-                     || ev.eventType == vr::VREvent_TrackedDeviceDeactivated)
-                    && ev.trackedDeviceIndex == vr::k_unTrackedDeviceIndex_Hmd))
-                spaceChanged_ = true;
+            if ((ev.eventType == vr::VREvent_TrackedDeviceActivated
+                 || ev.eventType == vr::VREvent_TrackedDeviceDeactivated)
+                && ev.trackedDeviceIndex == vr::k_unTrackedDeviceIndex_Hmd)
+                hardSpaceReset_ = true;
         }
         return running != 0;
     }
 
     bool checkSpaceReset() override {
         pendingUniverse_ = openVrUniverse(*sys_);
-        pendingOrigin_ = sys_->GetRawZeroPoseToStandingAbsoluteTrackingPose();
-        bool reset = spaceChanged_ || pendingUniverse_ != universe_;
-        for (int c = 0; c < 4; ++c)
-            reset |= length(col(origin_, c) - col(pendingOrigin_, c)) > 0.0005;
-        return reset;
+        return hardSpaceReset_ || pendingUniverse_ != universe_;
     }
 
     void acceptSpaceReset() override {
         universe_ = pendingUniverse_;
-        origin_ = pendingOrigin_;
+        origin_ = sys_->GetRawZeroPoseToStandingAbsoluteTrackingPose();
+        originValid_ = validOriginMatrix(origin_);
+        pendingShift_.reset();
+        hardSpaceReset_ = false;
+    }
+
+    std::optional<SpaceShift> takeSpaceShift() override {
+        auto out = pendingShift_;
+        pendingShift_.reset();
+        return out;
     }
 
     uint64_t currentUniverse() const override { return pendingUniverse_; }
@@ -187,9 +180,37 @@ public:
                               Clock::time_point) override {
         RuntimeObservation result { };
         vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount] { };
+        const vr::HmdMatrix34_t curOrigin = sys_->GetRawZeroPoseToStandingAbsoluteTrackingPose();
         sys_->GetDeviceToAbsoluteTrackingPose(
             vr::TrackingUniverseStanding, 0, poses, vr::k_unMaxTrackedDeviceCount
         );
+        if (validOriginMatrix(curOrigin)) {
+            if (originValid_) {
+                bool moved = false;
+                for (int c = 0; c < 4; ++c)
+                    moved |= length(col(origin_, c) - col(curOrigin, c)) > 1e-5;
+                if (moved) {
+                    Quat oldQ = orientation(col(origin_, 1), col(origin_, 2) * -1);
+                    Quat newQ = orientation(col(curOrigin, 1), col(curOrigin, 2) * -1);
+                    Quat r = normalize(multiply(newQ, conjugate(oldQ)));
+                    Vec t = col(curOrigin, 3) - rotate(r, col(origin_, 3));
+                    if (finite(t) && finite(r)) {
+                        if (pendingShift_) {
+                            pendingShift_->translation
+                                = t + rotate(r, pendingShift_->translation);
+                            pendingShift_->rotation
+                                = normalize(multiply(r, pendingShift_->rotation));
+                        } else {
+                            pendingShift_ = SpaceShift { t, r };
+                        }
+                    }
+                    origin_ = curOrigin;
+                }
+            } else {
+                origin_ = curOrigin;
+                originValid_ = true;
+            }
+        }
         result.connected = poses[0].bDeviceIsConnected;
         if (!openVrTracked(poses[0]))
             return result;
@@ -283,9 +304,7 @@ public:
     }
 
     bool publishOutput(const Frame& f, const Skeleton&, const Settings&) override {
-        return sendto(fd_, &f, sizeof(f), MSG_NOSIGNAL,
-                      reinterpret_cast<const sockaddr*>(&endpoint_.addr), endpoint_.length)
-            == sizeof(f);
+        return client_.sendFrame(endpoint_, f);
     }
 
     const char* connectedMessage() const override { return "SteamVR tracker driver connected\n"; }
@@ -293,13 +312,14 @@ public:
 
 private:
     vr::IVRSystem* sys_ { nullptr };
-    int fd_ { -1 };
+    LocalDatagramClient client_;
     Endpoint endpoint_;
     vr::HmdMatrix34_t origin_ { };
-    vr::HmdMatrix34_t pendingOrigin_ { };
+    bool originValid_ { false };
+    std::optional<SpaceShift> pendingShift_;
     uint64_t universe_ { 0 };
     uint64_t pendingUniverse_ { 0 };
-    bool spaceChanged_ { false };
+    bool hardSpaceReset_ { false };
     uint32_t vrchatPid_ { 0 };
     bool vrchatActive_ { false };
 };
@@ -322,6 +342,12 @@ public:
     bool checkSpaceReset() override { return xr_.spaceChanged(); }
     void acceptSpaceReset() override { }
     std::optional<SpaceShift> takeSpaceShift() override { return xr_.takeSpaceShift(); }
+    void relocateFrame(Frame& f, const SpaceShift& shift) const override {
+        for (auto& p : f.poses) {
+            p.p = shift.translation + rotate(shift.rotation, p.p);
+            p.q = normalize(multiply(shift.rotation, p.q));
+        }
+    }
     uint64_t currentUniverse() const override { return 1; }
 
     RuntimeObservation sample(int handsMask, bool aligning, bool readTriggerHold,
@@ -452,18 +478,7 @@ struct UiThreadGuard {
 void run(const RunOptions& opts) {
     Settings settings = loadSettings();
     fs::create_directories(configDir());
-    int lock = open((configDir() / "run.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB))
-        throw std::runtime_error("Cannot take tracker worker lock");
-
-    struct FdCloser {
-        int fd;
-        ~FdCloser() {
-            if (fd >= 0)
-                close(fd);
-        }
-    };
-    FdCloser lockCloser { lock };
+    ProcessLock lock(configDir() / "run.lock");
 
     const RuntimeBackend backendChoice = opts.backendOverride.value_or(settings.runtimeBackend);
     auto session = createTrackerSession(backendChoice, settings);
@@ -568,12 +583,14 @@ void run(const RunOptions& opts) {
         if (auto shift = session->takeSpaceShift()) {
             if (solver)
                 solver->relocateSpace(shift->translation, shift->rotation);
-            if (haveLast) {
-                for (auto& p : last.poses) {
-                    p.p = shift->translation + rotate(shift->rotation, p.p);
-                    p.q = normalize(multiply(shift->rotation, p.q));
-                }
+            if (pendingBed) {
+                pendingBed->pillow
+                    = shift->translation + rotate(shift->rotation, pendingBed->pillow);
+                pendingBed->toe = shift->translation + rotate(shift->rotation, pendingBed->toe);
+                pendingBed->toe.y = pendingBed->pillow.y;
             }
+            if (haveLast)
+                session->relocateFrame(last, *shift);
         }
         lastTriggerState = observation.triggerState;
         reset |= connected && !observation.connected;
@@ -1107,9 +1124,14 @@ void printUsage() {
 }
 
 int main(int argc, char** argv) {
+    enableUtf8Console();
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
+#ifdef _WIN32
+    SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+#else
     std::signal(SIGPIPE, SIG_IGN);
+#endif
     try {
         std::string cmd = argc > 1 ? argv[1] : "run";
         if (cmd == "run") {

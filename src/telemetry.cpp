@@ -3,9 +3,7 @@
 #include <cerrno>
 #include <cmath>
 #include <numbers>
-#include <poll.h>
 #include <stdexcept>
-#include <unistd.h>
 
 namespace poya {
 
@@ -32,21 +30,22 @@ JsonValue poseToJson(const Pose& p) {
     return obj;
 }
 
-bool verifyPeerUid(int fd) {
-    ucred cred { };
-    socklen_t len = sizeof(cred);
-    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0
-        && len == sizeof(cred) && cred.uid == geteuid();
-}
-
 }
 
 Endpoint defaultTelemetryEndpoint() {
+#ifdef _WIN32
+    return Endpoint("poyasimu-track-telemetry-v1");
+#else
     return Endpoint("poyasimu-track-telemetry-v1." + std::to_string(geteuid()));
+#endif
 }
 
 Endpoint defaultControlEndpoint() {
+#ifdef _WIN32
+    return Endpoint("poyasimu-track-control-v1");
+#else
     return Endpoint("poyasimu-track-control-v1." + std::to_string(geteuid()));
+#endif
 }
 
 std::string classifyPosture(bool valid, bool upright, const std::optional<SolverDiagnostics>& diag,
@@ -193,43 +192,28 @@ std::string snapshotToJsonLine(const TelemetrySnapshot& snap) {
 TelemetryServer::TelemetryServer() : TelemetryServer(defaultTelemetryEndpoint()) { }
 
 TelemetryServer::TelemetryServer(Endpoint endpoint) : endpoint_(std::move(endpoint)) {
-    listenFd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (listenFd_ < 0)
-        throw std::runtime_error("Cannot create telemetry socket");
-    if (bind(listenFd_, reinterpret_cast<const sockaddr*>(&endpoint_.addr), endpoint_.length) != 0
-        || listen(listenFd_, static_cast<int>(kMaxClients)) != 0) {
-        close(listenFd_);
-        listenFd_ = -1;
+    if (!listener_.bind(endpoint_, static_cast<int>(kMaxClients)))
         throw std::runtime_error("Cannot bind telemetry socket");
-    }
 }
 
 TelemetryServer::~TelemetryServer() { closeAll(); }
 
 void TelemetryServer::closeAll() {
-    for (auto& c : clients_) {
-        if (c.fd >= 0)
-            close(c.fd);
-    }
+    for (auto& c : clients_)
+        closeSocket(c.fd);
     clients_.clear();
-    if (listenFd_ >= 0) {
-        close(listenFd_);
-        listenFd_ = -1;
-    }
+    listener_.close();
 }
 
 void TelemetryServer::acceptPending() {
-    if (listenFd_ < 0)
+    if (!listener_.valid())
         return;
     while (true) {
-        int cfd = accept4(listenFd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (cfd < 0) {
-            if (errno == EINTR)
-                continue;
+        SocketHandle cfd = listener_.accept();
+        if (!validSocket(cfd))
             break;
-        }
-        if (clients_.size() >= kMaxClients || !verifyPeerUid(cfd)) {
-            close(cfd);
+        if (clients_.size() >= kMaxClients) {
+            closeSocket(cfd);
             continue;
         }
         clients_.push_back(Client { cfd, {}, 0, {} });
@@ -247,9 +231,10 @@ void TelemetryServer::publish(const std::function<std::string()>& buildLine,
 
     for (auto it = clients_.begin(); it != clients_.end();) {
         char probe;
-        ssize_t rn = recv(it->fd, &probe, 1, MSG_DONTWAIT | MSG_PEEK);
-        if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-            close(it->fd);
+        ptrdiff_t rn = socketRecv(it->fd, &probe, 1, true, true);
+        int rerr = rn < 0 ? socketLastError() : 0;
+        if (rn == 0 || (rn < 0 && !isSocketWouldBlock(rerr) && !isSocketInterrupted(rerr))) {
+            closeSocket(it->fd);
             it = clients_.erase(it);
             continue;
         }
@@ -268,24 +253,27 @@ void TelemetryServer::publish(const std::function<std::string()>& buildLine,
 
         bool drop = false;
         while (it->offset < it->pending.size()) {
-            ssize_t wn = send(it->fd, it->pending.data() + it->offset,
-                              it->pending.size() - it->offset, MSG_DONTWAIT | MSG_NOSIGNAL);
+            ptrdiff_t wn = socketSend(it->fd, it->pending.data() + it->offset,
+                                      it->pending.size() - it->offset, true);
             if (wn > 0) {
                 it->offset += static_cast<size_t>(wn);
-            } else if (wn < 0 && errno == EINTR) {
-                continue;
-            } else if (wn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (now - it->pendingSince >= kSlowClientTimeout)
-                    drop = true;
-                break;
             } else {
-                drop = true;
-                break;
+                int werr = socketLastError();
+                if (isSocketInterrupted(werr)) {
+                    continue;
+                } else if (isSocketWouldBlock(werr)) {
+                    if (now - it->pendingSince >= kSlowClientTimeout)
+                        drop = true;
+                    break;
+                } else {
+                    drop = true;
+                    break;
+                }
             }
         }
 
         if (drop) {
-            close(it->fd);
+            closeSocket(it->fd);
             it = clients_.erase(it);
             continue;
         }
@@ -305,27 +293,18 @@ TelemetryClient::TelemetryClient(Endpoint endpoint) : endpoint_(std::move(endpoi
 TelemetryClient::~TelemetryClient() { disconnect(); }
 
 void TelemetryClient::disconnect() {
-    if (fd_ >= 0) {
-        close(fd_);
-        fd_ = -1;
-    }
+    closeSocket(fd_);
     rxBuffer_.clear();
 }
 
 bool TelemetryClient::connectNonBlocking(std::chrono::steady_clock::time_point now) {
-    if (fd_ >= 0)
+    if (validSocket(fd_))
         return true;
     if (now < retryAt_)
         return false;
 
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        retryAt_ = now + kReconnectDelay;
-        return false;
-    }
-    if (connect(fd, reinterpret_cast<const sockaddr*>(&endpoint_.addr), endpoint_.length) != 0
-        || !verifyPeerUid(fd)) {
-        close(fd);
+    SocketHandle fd = connectLocalStream(endpoint_);
+    if (!validSocket(fd)) {
         retryAt_ = now + kReconnectDelay;
         return false;
     }
@@ -335,13 +314,13 @@ bool TelemetryClient::connectNonBlocking(std::chrono::steady_clock::time_point n
 }
 
 std::optional<std::string> TelemetryClient::pollLatestLine() {
-    if (fd_ < 0)
+    if (!validSocket(fd_))
         return std::nullopt;
 
     char buf[8192];
     size_t totalRead = 0;
     while (totalRead < 256 * 1024) {
-        ssize_t n = recv(fd_, buf, sizeof(buf), MSG_DONTWAIT);
+        ptrdiff_t n = socketRecv(fd_, buf, sizeof(buf), true);
         if (n > 0) {
             rxBuffer_.append(buf, static_cast<size_t>(n));
             totalRead += static_cast<size_t>(n);
@@ -358,11 +337,12 @@ std::optional<std::string> TelemetryClient::pollLatestLine() {
         } else if (n == 0) {
             disconnect();
             break;
-        } else if (errno == EINTR) {
-            continue;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            break;
         } else {
+            int err = socketLastError();
+            if (isSocketInterrupted(err))
+                continue;
+            if (isSocketWouldBlock(err))
+                break;
             disconnect();
             break;
         }
@@ -388,15 +368,9 @@ std::optional<std::string> TelemetryClient::pollLatestLine() {
 }
 
 std::optional<std::string> fetchTelemetryOnce(const Endpoint& endpoint, int timeoutMs) {
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0)
+    SocketHandle fd = connectLocalStream(endpoint, std::min(timeoutMs, 100));
+    if (!validSocket(fd))
         return std::nullopt;
-
-    if (connect(fd, reinterpret_cast<const sockaddr*>(&endpoint.addr), endpoint.length) != 0
-        || !verifyPeerUid(fd)) {
-        close(fd);
-        return std::nullopt;
-    }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     std::string buffer;
@@ -409,10 +383,10 @@ std::optional<std::string> fetchTelemetryOnce(const Endpoint& endpoint, int time
         if (remainMs <= 0)
             remainMs = 1;
 
-        pollfd pfd { fd, POLLIN, 0 };
-        int rc = poll(&pfd, 1, remainMs);
+        PollFd pfd { fd, POLLIN, 0 };
+        int rc = socketPoll(&pfd, 1, remainMs);
         if (rc < 0) {
-            if (errno == EINTR)
+            if (isSocketInterrupted(socketLastError()))
                 continue;
             break;
         }
@@ -420,15 +394,16 @@ std::optional<std::string> fetchTelemetryOnce(const Endpoint& endpoint, int time
             break;
 
         char chunk[4096];
-        ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
+        ptrdiff_t n = socketRecv(fd, chunk, sizeof(chunk), true);
         if (n <= 0) {
-            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            int err = n < 0 ? socketLastError() : 0;
+            if (n < 0 && (isSocketInterrupted(err) || isSocketWouldBlock(err)))
                 continue;
             break;
         }
         buffer.append(chunk, static_cast<size_t>(n));
         if (auto nl = buffer.find('\n'); nl != std::string::npos) {
-            close(fd);
+            closeSocket(fd);
             if (nl > kMaxTelemetryLineBytes)
                 return std::nullopt;
             return buffer.substr(0, nl);
@@ -437,50 +412,35 @@ std::optional<std::string> fetchTelemetryOnce(const Endpoint& endpoint, int time
             break;
     }
 
-    close(fd);
+    closeSocket(fd);
     return std::nullopt;
 }
 
 ControlServer::ControlServer() : ControlServer(defaultControlEndpoint()) { }
 
 ControlServer::ControlServer(Endpoint endpoint) : endpoint_(std::move(endpoint)) {
-    listenFd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (listenFd_ < 0)
-        throw std::runtime_error("Cannot create control socket");
-    if (bind(listenFd_, reinterpret_cast<const sockaddr*>(&endpoint_.addr), endpoint_.length) != 0
-        || listen(listenFd_, static_cast<int>(kMaxClients)) != 0) {
-        close(listenFd_);
-        listenFd_ = -1;
+    if (!listener_.bind(endpoint_, static_cast<int>(kMaxClients)))
         throw std::runtime_error("Cannot bind control socket");
-    }
 }
 
 ControlServer::~ControlServer() {
-    for (auto& c : clients_) {
-        if (c.fd >= 0)
-            close(c.fd);
-    }
+    for (auto& c : clients_)
+        closeSocket(c.fd);
     clients_.clear();
-    if (listenFd_ >= 0) {
-        close(listenFd_);
-        listenFd_ = -1;
-    }
+    listener_.close();
 }
 
 void ControlServer::poll(const std::function<JsonValue(const JsonValue&)>& handler,
                          std::chrono::steady_clock::time_point now) {
-    if (listenFd_ < 0)
+    if (!listener_.valid())
         return;
 
     while (true) {
-        int cfd = accept4(listenFd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (cfd < 0) {
-            if (errno == EINTR)
-                continue;
+        SocketHandle cfd = listener_.accept();
+        if (!validSocket(cfd))
             break;
-        }
-        if (clients_.size() >= kMaxClients || !verifyPeerUid(cfd)) {
-            close(cfd);
+        if (clients_.size() >= kMaxClients) {
+            closeSocket(cfd);
             continue;
         }
         clients_.push_back(Client { cfd, {}, {}, 0, false, now });
@@ -493,7 +453,7 @@ void ControlServer::poll(const std::function<JsonValue(const JsonValue&)>& handl
             char buf[4096];
             bool eof = false;
             while (true) {
-                ssize_t n = recv(it->fd, buf, sizeof(buf), MSG_DONTWAIT);
+                ptrdiff_t n = socketRecv(it->fd, buf, sizeof(buf), true);
                 if (n > 0) {
                     it->rx.append(buf, static_cast<size_t>(n));
                     if (it->rx.size() > kMaxCtrlBytes) {
@@ -503,11 +463,12 @@ void ControlServer::poll(const std::function<JsonValue(const JsonValue&)>& handl
                 } else if (n == 0) {
                     eof = true;
                     break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
                 } else {
+                    int err = socketLastError();
+                    if (isSocketInterrupted(err))
+                        continue;
+                    if (isSocketWouldBlock(err))
+                        break;
                     drop = true;
                     break;
                 }
@@ -534,15 +495,16 @@ void ControlServer::poll(const std::function<JsonValue(const JsonValue&)>& handl
 
         if (!drop && it->handled) {
             while (it->txOffset < it->tx.size()) {
-                ssize_t wn = send(it->fd, it->tx.data() + it->txOffset,
-                                  it->tx.size() - it->txOffset, MSG_DONTWAIT | MSG_NOSIGNAL);
+                ptrdiff_t wn = socketSend(it->fd, it->tx.data() + it->txOffset,
+                                          it->tx.size() - it->txOffset, true);
                 if (wn > 0) {
                     it->txOffset += static_cast<size_t>(wn);
-                } else if (wn < 0 && errno == EINTR) {
-                    continue;
-                } else if (wn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    break;
                 } else {
+                    int err = socketLastError();
+                    if (isSocketInterrupted(err))
+                        continue;
+                    if (isSocketWouldBlock(err))
+                        break;
                     drop = true;
                     break;
                 }
@@ -552,7 +514,7 @@ void ControlServer::poll(const std::function<JsonValue(const JsonValue&)>& handl
         }
 
         if (drop) {
-            close(it->fd);
+            closeSocket(it->fd);
             it = clients_.erase(it);
         } else {
             ++it;
@@ -562,15 +524,9 @@ void ControlServer::poll(const std::function<JsonValue(const JsonValue&)>& handl
 
 std::optional<JsonValue> sendControlRequest(const JsonValue& request, const Endpoint& endpoint,
                                             int timeoutMs) {
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0)
+    SocketHandle fd = connectLocalStream(endpoint, std::min(timeoutMs, 100));
+    if (!validSocket(fd))
         return std::nullopt;
-
-    if (connect(fd, reinterpret_cast<const sockaddr*>(&endpoint.addr), endpoint.length) != 0
-        || !verifyPeerUid(fd)) {
-        close(fd);
-        return std::nullopt;
-    }
 
     std::string payload = dumpJson(request) + "\n";
     size_t sent = 0;
@@ -579,29 +535,29 @@ std::optional<JsonValue> sendControlRequest(const JsonValue& request, const Endp
     while (sent < payload.size()) {
         auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
-            close(fd);
+            closeSocket(fd);
             return std::nullopt;
         }
         int remainMs = std::max(1, static_cast<int>(
                                        std::chrono::duration_cast<std::chrono::milliseconds>(
                                            deadline - now)
                                            .count()));
-        pollfd pfd { fd, POLLOUT, 0 };
-        int rc = ::poll(&pfd, 1, remainMs);
+        PollFd pfd { fd, POLLOUT, 0 };
+        int rc = socketPoll(&pfd, 1, remainMs);
         if (rc <= 0) {
-            if (rc < 0 && errno == EINTR)
+            if (rc < 0 && isSocketInterrupted(socketLastError()))
                 continue;
-            close(fd);
+            closeSocket(fd);
             return std::nullopt;
         }
-        ssize_t wn = send(fd, payload.data() + sent, payload.size() - sent,
-                          MSG_DONTWAIT | MSG_NOSIGNAL);
+        ptrdiff_t wn = socketSend(fd, payload.data() + sent, payload.size() - sent, true);
         if (wn > 0) {
             sent += static_cast<size_t>(wn);
-        } else if (wn < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-            continue;
         } else {
-            close(fd);
+            int err = socketLastError();
+            if (isSocketInterrupted(err) || isSocketWouldBlock(err))
+                continue;
+            closeSocket(fd);
             return std::nullopt;
         }
     }
@@ -615,19 +571,19 @@ std::optional<JsonValue> sendControlRequest(const JsonValue& request, const Endp
                                        std::chrono::duration_cast<std::chrono::milliseconds>(
                                            deadline - now)
                                            .count()));
-        pollfd pfd { fd, POLLIN, 0 };
-        int rc = ::poll(&pfd, 1, remainMs);
+        PollFd pfd { fd, POLLIN, 0 };
+        int rc = socketPoll(&pfd, 1, remainMs);
         if (rc <= 0) {
-            if (rc < 0 && errno == EINTR)
+            if (rc < 0 && isSocketInterrupted(socketLastError()))
                 continue;
             break;
         }
         char buf[4096];
-        ssize_t rn = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        ptrdiff_t rn = socketRecv(fd, buf, sizeof(buf), true);
         if (rn > 0) {
             rx.append(buf, static_cast<size_t>(rn));
             if (auto nl = rx.find('\n'); nl != std::string::npos) {
-                close(fd);
+                closeSocket(fd);
                 try {
                     return parseJson(std::string_view(rx.data(), nl));
                 } catch (...) {
@@ -638,14 +594,15 @@ std::optional<JsonValue> sendControlRequest(const JsonValue& request, const Endp
                 break;
         } else if (rn == 0) {
             break;
-        } else if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-            continue;
         } else {
+            int err = socketLastError();
+            if (isSocketInterrupted(err) || isSocketWouldBlock(err))
+                continue;
             break;
         }
     }
 
-    close(fd);
+    closeSocket(fd);
     return std::nullopt;
 }
 

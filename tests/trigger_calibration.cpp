@@ -1,20 +1,15 @@
 #include "ui_server.hpp"
 #include "vrchat_log.hpp"
-#include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <netinet/in.h>
 #include <numbers>
-#include <poll.h>
 #include <sstream>
 #include <stdexcept>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace poya;
@@ -30,7 +25,8 @@ void check(bool cond, const char* msg) {
 struct TempDir {
     fs::path path;
     explicit TempDir(const char* prefix) {
-        path = fs::temp_directory_path() / (std::string(prefix) + "-" + std::to_string(getpid()));
+        path = fs::temp_directory_path()
+            / (std::string(prefix) + "-" + std::to_string(currentProcessId()));
         fs::remove_all(path);
         fs::create_directories(path);
     }
@@ -343,8 +339,8 @@ void testSimulatorScenarioAndControlApi() {
 
     // ControlServer <-> sendControlRequest + UiServer /api/calibration
     TempDir tmp("poyasimu-calapi-test");
-    Endpoint telEp("poyasimu-cal-tel." + std::to_string(getpid()));
-    Endpoint ctrlEp("poyasimu-cal-ctrl." + std::to_string(getpid()));
+    Endpoint telEp("poyasimu-cal-tel." + std::to_string(currentProcessId()));
+    Endpoint ctrlEp("poyasimu-cal-ctrl." + std::to_string(currentProcessId()));
 
     ControlServer ctrlServer(ctrlEp);
     std::atomic<bool> stopCtrl { false };
@@ -379,32 +375,37 @@ void testSimulatorScenarioAndControlApi() {
 
     auto post = [&](const std::string& path, const std::string& body,
                     const std::string& extraHdr = "") {
-        int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        ensureSocketsInitialized();
+#ifdef _WIN32
+        SocketHandle fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+        SocketHandle fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#endif
         sockaddr_in addr { };
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
         inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-        check(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "connect ui");
+        check(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "connect ui");
         std::ostringstream oss;
         oss << "POST " << path << " HTTP/1.1\r\nHost: 127.0.0.1:" << port
             << "\r\nContent-Type: application/json\r\nContent-Length: " << body.size() << "\r\n"
             << extraHdr << "Connection: close\r\n\r\n"
             << body;
         std::string raw = oss.str();
-        check(send(fd, raw.data(), raw.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(raw.size()),
+        check(socketSend(fd, raw.data(), raw.size(), false) == static_cast<ptrdiff_t>(raw.size()),
               "send post");
         std::string resp;
         char buf[4096];
         while (true) {
-            pollfd pfd { fd, POLLIN, 0 };
-            if (poll(&pfd, 1, 2000) <= 0)
+            PollFd pfd { fd, POLLIN, 0 };
+            if (socketPoll(&pfd, 1, 2000) <= 0)
                 break;
-            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            ptrdiff_t n = socketRecv(fd, buf, sizeof(buf), false);
             if (n <= 0)
                 break;
             resp.append(buf, static_cast<size_t>(n));
         }
-        close(fd);
+        closeSocket(fd);
         return resp;
     };
 

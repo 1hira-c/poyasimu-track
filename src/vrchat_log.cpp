@@ -65,6 +65,21 @@ std::optional<fs::path> detectVrchatLogDir(const fs::path& overrideDir) {
             return p;
     }
 
+#ifdef _WIN32
+    std::vector<fs::path> candidates;
+    if (const char* profile = std::getenv("USERPROFILE"); profile && *profile)
+        candidates.push_back(fs::path(profile) / "AppData" / "LocalLow" / "VRChat" / "VRChat");
+    if (const char* localAppData = std::getenv("LOCALAPPDATA"); localAppData && *localAppData) {
+        fs::path localPath(localAppData);
+        if (localPath.has_parent_path())
+            candidates.push_back(localPath.parent_path() / "LocalLow" / "VRChat" / "VRChat");
+    }
+    for (const auto& candidate : candidates) {
+        if (fs::is_directory(candidate, ec))
+            return candidate;
+    }
+    return std::nullopt;
+#else
     const char* home = std::getenv("HOME");
     if (!home || !*home)
         return std::nullopt;
@@ -86,6 +101,7 @@ std::optional<fs::path> detectVrchatLogDir(const fs::path& overrideDir) {
             return candidate;
     }
     return std::nullopt;
+#endif
 }
 
 void VrchatLogWatcher::reset() {

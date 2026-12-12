@@ -1,21 +1,14 @@
 #include "ui_server.hpp"
 #include "embedded_ui.hpp"
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
-#include <fcntl.h>
 #include <fstream>
 #include <iterator>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <sstream>
 #include <stdexcept>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -128,7 +121,7 @@ std::optional<std::string> readUiDiskFile(const fs::path& uiDir, const char* fil
 }
 
 struct HttpConn {
-    int fd { -1 };
+    SocketHandle fd { kInvalidSocket };
     std::string rx;
     std::string tx;
     size_t txOffset { 0 };
@@ -148,24 +141,45 @@ UiServer::UiServer(UiServerOptions options) : options_(std::move(options)) {
 UiServer::~UiServer() { cleanup(); }
 
 void UiServer::cleanup() {
-    if (listenFd_ >= 0) {
-        close(listenFd_);
-        listenFd_ = -1;
-    }
+    closeSocket(listenFd_);
+#ifdef _WIN32
+    closeSocket(wakeupRecv_);
+    closeSocket(wakeupSend_);
+#else
     for (int& fd : wakeupFds_) {
         if (fd >= 0) {
             close(fd);
             fd = -1;
         }
     }
+#endif
 }
 
 void UiServer::start() {
-    if (listenFd_ >= 0)
+    if (validSocket(listenFd_))
         return;
 
+    ensureSocketsInitialized();
+#ifdef _WIN32
+    wakeupRecv_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    wakeupSend_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in wakeAddr { };
+    wakeAddr.sin_family = AF_INET;
+    wakeAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    wakeAddr.sin_port = htons(0);
+    int wakeLen = sizeof(wakeAddr);
+    if (!validSocket(wakeupRecv_) || !validSocket(wakeupSend_)
+        || !setNonBlocking(wakeupRecv_) || !setNonBlocking(wakeupSend_)
+        || ::bind(wakeupRecv_, reinterpret_cast<const sockaddr*>(&wakeAddr), sizeof(wakeAddr)) != 0
+        || getsockname(wakeupRecv_, reinterpret_cast<sockaddr*>(&wakeAddr), &wakeLen) != 0
+        || ::connect(wakeupSend_, reinterpret_cast<const sockaddr*>(&wakeAddr), wakeLen) != 0) {
+        cleanup();
+        throw std::runtime_error("Cannot create UI server wakeup socket");
+    }
+#else
     if (pipe2(wakeupFds_, O_NONBLOCK | O_CLOEXEC) != 0)
         throw std::runtime_error("Cannot create UI server wakeup pipe");
+#endif
 
     addrinfo hints { };
     hints.ai_family = AF_UNSPEC;
@@ -178,21 +192,37 @@ void UiServer::start() {
                          portStr.c_str(), &hints, &res);
     if (rc != 0 || !res) {
         cleanup();
-        throw std::runtime_error(std::string("Cannot resolve UI server address: ")
-                                 + gai_strerror(rc));
+#ifdef _WIN32
+        std::string errMsg = gai_strerrorA(rc);
+#else
+        std::string errMsg = gai_strerror(rc);
+#endif
+        throw std::runtime_error(std::string("Cannot resolve UI server address: ") + errMsg);
     }
 
     int lastErr = 0;
     for (addrinfo* rp = res; rp; rp = rp->ai_next) {
-        int fd = socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
-                        rp->ai_protocol);
-        if (fd < 0) {
-            lastErr = errno;
+#ifdef _WIN32
+        SocketHandle fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (!validSocket(fd)) {
+            lastErr = socketLastError();
             continue;
         }
-        int yes = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-        if (bind(fd, rp->ai_addr, rp->ai_addrlen) == 0 && listen(fd, 32) == 0) {
+        if (!setNonBlocking(fd)) {
+            lastErr = socketLastError();
+            closeSocket(fd);
+            continue;
+        }
+#else
+        SocketHandle fd = ::socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                                   rp->ai_protocol);
+        if (!validSocket(fd)) {
+            lastErr = socketLastError();
+            continue;
+        }
+#endif
+        setReuseAddr(fd);
+        if (::bind(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0 && ::listen(fd, 32) == 0) {
             sockaddr_storage bound { };
             socklen_t len = sizeof(bound);
             if (getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len) == 0) {
@@ -204,14 +234,15 @@ void UiServer::start() {
             listenFd_ = fd;
             break;
         }
-        lastErr = errno;
-        close(fd);
+        lastErr = socketLastError();
+        closeSocket(fd);
     }
     freeaddrinfo(res);
 
-    if (listenFd_ < 0) {
+    if (!validSocket(listenFd_)) {
         cleanup();
-        throw std::runtime_error(std::string("Cannot bind UI server: ") + std::strerror(lastErr));
+        throw std::runtime_error(std::string("Cannot bind UI server: ")
+                                 + socketErrorMessage(lastErr));
     }
 }
 
@@ -223,14 +254,21 @@ std::string UiServer::url() const {
 }
 
 void UiServer::stop() {
+#ifdef _WIN32
+    if (validSocket(wakeupSend_)) {
+        char b = 1;
+        (void)socketSend(wakeupSend_, &b, 1, true);
+    }
+#else
     if (wakeupFds_[1] >= 0) {
         char b = 1;
         (void)write(wakeupFds_[1], &b, 1);
     }
+#endif
 }
 
 void UiServer::runLoop(const std::atomic<bool>& stopFlag) {
-    if (listenFd_ < 0)
+    if (!validSocket(listenFd_))
         start();
 
     Settings settings { };
@@ -475,7 +513,7 @@ void UiServer::runLoop(const std::atomic<bool>& stopFlag) {
         char buf[8192];
         bool eof = false;
         while (true) {
-            ssize_t n = recv(conn.fd, buf, sizeof(buf), MSG_DONTWAIT);
+            ptrdiff_t n = socketRecv(conn.fd, buf, sizeof(buf), true);
             if (n > 0) {
                 conn.rx.append(buf, static_cast<size_t>(n));
                 if (conn.rx.size() > kMaxHeaderBytes + kMaxBodyBytes) {
@@ -487,11 +525,12 @@ void UiServer::runLoop(const std::atomic<bool>& stopFlag) {
             } else if (n == 0) {
                 eof = true;
                 break;
-            } else if (errno == EINTR) {
-                continue;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
             } else {
+                int err = socketLastError();
+                if (isSocketInterrupted(err))
+                    continue;
+                if (isSocketWouldBlock(err))
+                    break;
                 return false;
             }
         }
@@ -594,20 +633,22 @@ void UiServer::runLoop(const std::atomic<bool>& stopFlag) {
 
     auto flushConnectionWrite = [&](HttpConn& conn, Clock::time_point now) -> bool {
         while (conn.txOffset < conn.tx.size()) {
-            ssize_t wn = send(conn.fd, conn.tx.data() + conn.txOffset,
-                              conn.tx.size() - conn.txOffset, MSG_DONTWAIT | MSG_NOSIGNAL);
+            ptrdiff_t wn = socketSend(conn.fd, conn.tx.data() + conn.txOffset,
+                                      conn.tx.size() - conn.txOffset, true);
             if (wn > 0) {
                 conn.txOffset += static_cast<size_t>(wn);
                 conn.stalledSince = { };
-            } else if (wn < 0 && errno == EINTR) {
-                continue;
-            } else if (wn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (conn.stalledSince == Clock::time_point { })
-                    conn.stalledSince = now;
-                else if (now - conn.stalledSince > 1500ms)
-                    return false;
-                return true;
             } else {
+                int err = socketLastError();
+                if (isSocketInterrupted(err))
+                    continue;
+                if (isSocketWouldBlock(err)) {
+                    if (conn.stalledSince == Clock::time_point { })
+                        conn.stalledSince = now;
+                    else if (now - conn.stalledSince > 1500ms)
+                        return false;
+                    return true;
+                }
                 return false;
             }
         }
@@ -622,23 +663,27 @@ void UiServer::runLoop(const std::atomic<bool>& stopFlag) {
 
         telemetry.connectNonBlocking(now);
 
-        std::vector<pollfd> pfds;
+        std::vector<PollFd> pfds;
         pfds.reserve(2 + conns.size() + (telemetry.connected() ? 1 : 0));
-        pfds.push_back(pollfd { listenFd_, POLLIN, 0 });
-        pfds.push_back(pollfd { wakeupFds_[0], POLLIN, 0 });
+        pfds.push_back(PollFd { listenFd_, POLLIN, 0 });
+#ifdef _WIN32
+        pfds.push_back(PollFd { wakeupRecv_, POLLIN, 0 });
+#else
+        pfds.push_back(PollFd { wakeupFds_[0], POLLIN, 0 });
+#endif
         const size_t telIdx = telemetry.connected() ? pfds.size() : size_t(-1);
         if (telemetry.connected())
-            pfds.push_back(pollfd { telemetry.fd(), POLLIN, 0 });
+            pfds.push_back(PollFd { telemetry.fd(), POLLIN, 0 });
         const size_t connStartIdx = pfds.size();
         for (const auto& c : conns) {
             short events = (!c.requestHandled || c.isSse) ? POLLIN : 0;
             if (c.txOffset < c.tx.size())
                 events |= POLLOUT;
-            pfds.push_back(pollfd { c.fd, events, 0 });
+            pfds.push_back(PollFd { c.fd, events, 0 });
         }
 
-        int prc = poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 16);
-        if (prc < 0 && errno == EINTR)
+        int prc = socketPoll(pfds.data(), pfds.size(), 16);
+        if (prc < 0 && isSocketInterrupted(socketLastError()))
             continue;
         if (prc < 0)
             break;
@@ -647,23 +692,28 @@ void UiServer::runLoop(const std::atomic<bool>& stopFlag) {
 
         if (pfds[1].revents & POLLIN) {
             char drain[64];
+#ifdef _WIN32
+            while (socketRecv(wakeupRecv_, drain, sizeof(drain), true) > 0) { }
+#else
             while (read(wakeupFds_[0], drain, sizeof(drain)) > 0) { }
+#endif
             if (stopFlag.load(std::memory_order_relaxed))
                 break;
         }
 
         if (pfds[0].revents & POLLIN) {
             while (true) {
-                int cfd = accept4(listenFd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-                if (cfd < 0) {
-                    if (errno == EINTR)
+                SocketHandle cfd = socketAcceptNonBlocking(listenFd_);
+                if (!validSocket(cfd)) {
+                    if (isSocketInterrupted(socketLastError()))
                         continue;
                     break;
                 }
                 if (conns.size() >= kMaxConnections) {
-                    close(cfd);
+                    closeSocket(cfd);
                     continue;
                 }
+                setTcpNoDelay(cfd);
                 conns.push_back(HttpConn { cfd, {}, {}, 0, false, false, false, {} });
             }
         }
@@ -715,7 +765,7 @@ void UiServer::runLoop(const std::atomic<bool>& stopFlag) {
             if (keep && conns[i].txOffset < conns[i].tx.size())
                 keep = flushConnectionWrite(conns[i], now);
             if (!keep) {
-                close(conns[i].fd);
+                closeSocket(conns[i].fd);
                 conns.erase(conns.begin() + static_cast<ptrdiff_t>(i));
                 continue;
             }
@@ -725,7 +775,7 @@ void UiServer::runLoop(const std::atomic<bool>& stopFlag) {
         queueSseBroadcast(false);
         for (size_t i = 0; i < conns.size();) {
             if (conns[i].txOffset < conns[i].tx.size() && !flushConnectionWrite(conns[i], now)) {
-                close(conns[i].fd);
+                closeSocket(conns[i].fd);
                 conns.erase(conns.begin() + static_cast<ptrdiff_t>(i));
                 continue;
             }
@@ -734,7 +784,7 @@ void UiServer::runLoop(const std::atomic<bool>& stopFlag) {
     }
 
     for (auto& c : conns)
-        close(c.fd);
+        closeSocket(c.fd);
     conns.clear();
 }
 

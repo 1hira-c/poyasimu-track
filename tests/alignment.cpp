@@ -78,6 +78,38 @@ void seatedWorkflow() {
               && length(afterDrag.nodes[Waist].p - (dragT + rotate(dragR, beforeDrag.nodes[Waist].p)))
                   < 1e-4,
           "space drag preserves lying posture and bed alignment");
+
+    // Simulate SteamVR / OVR Advanced Settings Space Drag changing Raw->Standing origin (M_old -> M_new).
+    struct Rigid {
+        Vec t;
+        Quat q;
+        Vec toStanding(Vec pRaw) const { return t + rotate(q, pRaw); }
+        Vec toRaw(Vec pStand) const { return rotate(conjugate(q), pStand - t); }
+    };
+    Rigid mOld { { 0.4, -0.2, 0.7 }, orientation(up, unit({ 0.3, 0, -0.95 }, { 0, 0, -1 })) };
+    Rigid mNew { { -1.1, 0.85, -0.5 }, orientation(up, unit({ -0.8, 0, -0.6 }, { 0, 0, -1 })) };
+    Vec rawHead = mOld.toRaw(lying.head);
+    Vec rawRight = rotate(conjugate(mOld.q), lying.headRight);
+    Vec rawFwd = rotate(conjugate(mOld.q), lying.forward);
+
+    Solver ovr(*bed);
+    auto beforeOvr = ovr.step(lying, 1. / 60);
+    Vec rawWaistBefore = mOld.toRaw(beforeOvr.nodes[Waist].p);
+    Vec rawFootBefore = mOld.toRaw(beforeOvr.nodes[LeftFoot].p);
+
+    Quat shiftR = normalize(multiply(mNew.q, conjugate(mOld.q)));
+    Vec shiftT = mNew.t - rotate(shiftR, mOld.t);
+    ovr.relocateSpace(shiftT, shiftR);
+
+    Input afterOvrIn { mNew.toStanding(rawHead), rotate(mNew.q, rawRight), rotate(mNew.q, rawFwd), {} };
+    auto afterOvr = ovr.step(afterOvrIn, 1. / 60);
+    Vec rawWaistAfter = mNew.toRaw(afterOvr.nodes[Waist].p);
+    Vec rawFootAfter = mNew.toRaw(afterOvr.nodes[LeftFoot].p);
+    check(std::abs(afterOvr.sit - beforeOvr.sit) < 1e-6
+              && std::abs(afterOvr.roll - beforeOvr.roll) < 1e-6
+              && length(rawWaistAfter - rawWaistBefore) < 1e-5
+              && length(rawFootAfter - rawFootBefore) < 1e-5,
+          "SteamVR origin shift keeps raw tracker poses invariant under OVR space drag");
 }
 }
 int main() {

@@ -1,3 +1,4 @@
+#include "platform.hpp"
 #include "settings.hpp"
 #include <cmath>
 #include <filesystem>
@@ -5,7 +6,6 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace poya;
@@ -20,7 +20,8 @@ void check(bool cond, const char* msg) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = fs::temp_directory_path() / ("poyasimu-settings-test-" + std::to_string(getpid()));
+        path = fs::temp_directory_path()
+            / ("poyasimu-settings-test-" + std::to_string(currentProcessId()));
         fs::remove_all(path);
         fs::create_directories(path);
     }
