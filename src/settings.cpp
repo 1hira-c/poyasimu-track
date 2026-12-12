@@ -6,7 +6,7 @@
 #include <iterator>
 #include <sstream>
 #include <stdexcept>
-#include <unistd.h>
+#include "platform.hpp"
 
 namespace fs = std::filesystem;
 
@@ -575,11 +575,23 @@ void validateSettings(const Settings& s) {
 }
 
 fs::path configDir() {
+    if (auto p = std::getenv("POYASIMU_CONFIG_DIR"); p && *p)
+        return fs::path(p);
+#ifdef _WIN32
+    if (auto p = std::getenv("APPDATA"); p && *p)
+        return fs::path(p) / "poyasimu-track";
+    if (auto p = std::getenv("LOCALAPPDATA"); p && *p)
+        return fs::path(p) / "poyasimu-track";
+    if (auto p = std::getenv("USERPROFILE"); p && *p)
+        return fs::path(p) / ".config" / "poyasimu-track";
+    throw std::runtime_error("APPDATA, LOCALAPPDATA, or USERPROFILE is required");
+#else
     if (auto p = std::getenv("XDG_CONFIG_HOME"); p && *p)
         return fs::path(p) / "poyasimu-track";
     if (auto p = std::getenv("HOME"); p && *p)
         return fs::path(p) / ".config/poyasimu-track";
     throw std::runtime_error("HOME or XDG_CONFIG_HOME is required");
+#endif
 }
 
 fs::path settingsFilePath(const fs::path& dir) { return dir / "settings.json"; }
@@ -655,14 +667,14 @@ void saveSettings(const Settings& s, const fs::path& dir) {
         root.set(std::string(spec.key), spec.get(s));
 
     const auto target = settingsFilePath(dir);
-    const auto tmp = dir / ("settings.json." + std::to_string(getpid()) + ".tmp");
+    const auto tmp = dir / ("settings.json." + std::to_string(currentProcessId()) + ".tmp");
     {
         std::ofstream out(tmp);
         out.exceptions(std::ios::badbit | std::ios::failbit);
         out << dumpJson(root, true) << '\n';
         out.close();
     }
-    fs::rename(tmp, target);
+    atomicReplaceFile(tmp, target);
 }
 
 Settings applySettingsPatch(const Settings& current, const JsonValue& valuesObject) {

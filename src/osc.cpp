@@ -1,14 +1,9 @@
 #include "osc.hpp"
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
-#include <netdb.h>
-#include <netinet/in.h>
 #include <numbers>
-#include <sys/socket.h>
-#include <unistd.h>
 
 namespace poya {
 
@@ -203,19 +198,16 @@ std::vector<OscMessage> decodeOscPacket(const uint8_t* data, size_t size) {
 }
 
 VrchatOscSender::~VrchatOscSender() {
-    if (fd_ >= 0)
-        close(fd_);
+    poya::closeSocket(fd_);
 }
 
 bool VrchatOscSender::configure(const std::string& host, uint16_t port) {
+    ensureSocketsInitialized();
     const std::string targetHost = host.empty() ? std::string("127.0.0.1") : host;
-    if (configured_ && targetHost == host_ && port == port_ && fd_ >= 0)
+    if (configured_ && targetHost == host_ && port == port_ && validSocket(fd_))
         return true;
 
-    if (fd_ >= 0) {
-        close(fd_);
-        fd_ = -1;
-    }
+    poya::closeSocket(fd_);
     configured_ = false;
     host_ = targetHost;
     port_ = port;
@@ -231,28 +223,38 @@ bool VrchatOscSender::configure(const std::string& host, uint16_t port) {
         return false;
 
     for (addrinfo* rp = res; rp; rp = rp->ai_next) {
-        int fd = socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
-                        rp->ai_protocol);
-        if (fd < 0)
+#ifdef _WIN32
+        SocketHandle fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (!validSocket(fd))
             continue;
-        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+        if (!setNonBlocking(fd)) {
+            poya::closeSocket(fd);
+            continue;
+        }
+#else
+        SocketHandle fd = ::socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                                   rp->ai_protocol);
+        if (!validSocket(fd))
+            continue;
+#endif
+        if (::connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) {
             fd_ = fd;
             configured_ = true;
             break;
         }
-        close(fd);
+        poya::closeSocket(fd);
     }
     freeaddrinfo(res);
     return configured_;
 }
 
 bool VrchatOscSender::sendMessage(std::string_view address, Vec v) {
-    if (fd_ < 0)
+    if (!validSocket(fd_))
         return false;
     auto pkt = encodeOscVec3(address, static_cast<float>(v.x), static_cast<float>(v.y),
                              static_cast<float>(v.z));
-    ssize_t n = send(fd_, pkt.data(), pkt.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
-    return n == static_cast<ssize_t>(pkt.size());
+    ptrdiff_t n = socketSend(fd_, pkt.data(), pkt.size(), true);
+    return n == static_cast<ptrdiff_t>(pkt.size());
 }
 
 bool VrchatOscSender::sendMessage(std::string_view address, UnityEulerDeg e) {
@@ -260,7 +262,7 @@ bool VrchatOscSender::sendMessage(std::string_view address, UnityEulerDeg e) {
 }
 
 bool VrchatOscSender::sendTrackers(const Skeleton& body, bool sendHead) {
-    if (!configured_ || fd_ < 0)
+    if (!configured_ || !validSocket(fd_))
         return false;
 
     static constexpr std::array<const char*, 5> kPosAddr {
@@ -305,16 +307,14 @@ std::string VrchatOscSender::targetLabel() const {
 VrchatOscReceiver::~VrchatOscReceiver() { closeSocket(); }
 
 void VrchatOscReceiver::closeSocket() {
-    if (fd_ >= 0) {
-        close(fd_);
-        fd_ = -1;
-    }
+    poya::closeSocket(fd_);
     boundPort_ = 0;
 }
 
 bool VrchatOscReceiver::configure(uint16_t port) {
+    ensureSocketsInitialized();
     if (triedPort_ && port == requestedPort_)
-        return fd_ >= 0;
+        return validSocket(fd_);
 
     closeSocket();
     requestedPort_ = port;
@@ -322,20 +322,29 @@ bool VrchatOscReceiver::configure(uint16_t port) {
     if (port == 0)
         return false;
 
-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0)
+#ifdef _WIN32
+    SocketHandle fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (!validSocket(fd))
         return false;
+    if (!setNonBlocking(fd)) {
+        poya::closeSocket(fd);
+        return false;
+    }
+#else
+    SocketHandle fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (!validSocket(fd))
+        return false;
+#endif
 
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    setReuseAddr(fd);
 
     sockaddr_in addr { };
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
-    if (bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-        close(fd);
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        poya::closeSocket(fd);
         return false;
     }
 
@@ -348,10 +357,10 @@ bool VrchatOscReceiver::configure(uint16_t port) {
 }
 
 OscGestureFallback VrchatOscReceiver::poll(std::chrono::steady_clock::time_point now) {
-    if (fd_ >= 0) {
+    if (validSocket(fd_)) {
         uint8_t buf[4096];
         for (int i = 0; i < 64; ++i) {
-            ssize_t n = recv(fd_, buf, sizeof(buf), MSG_DONTWAIT);
+            ptrdiff_t n = socketRecv(fd_, buf, sizeof(buf), true);
             if (n <= 0)
                 break;
             auto msgs = decodeOscPacket(buf, static_cast<size_t>(n));

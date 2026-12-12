@@ -1,5 +1,6 @@
 #pragma once
 
+#include "platform.hpp"
 #include "solver.hpp"
 #include "trigger_cal.hpp"
 #include <array>
@@ -44,7 +45,7 @@ public:
     std::string targetLabel() const;
 
 private:
-    int fd_ { -1 };
+    SocketHandle fd_ { kInvalidSocket };
     std::string host_;
     uint16_t port_ { 0 };
     bool configured_ { false };
@@ -71,12 +72,12 @@ public:
 
     bool configure(uint16_t port);
     uint16_t boundPort() const { return boundPort_; }
-    bool active() const { return fd_ >= 0; }
+    bool active() const { return validSocket(fd_); }
     OscGestureFallback poll(std::chrono::steady_clock::time_point now);
     void closeSocket();
 
 private:
-    int fd_ { -1 };
+    SocketHandle fd_ { kInvalidSocket };
     uint16_t requestedPort_ { 0 };
     uint16_t boundPort_ { 0 };
     bool triedPort_ { false };

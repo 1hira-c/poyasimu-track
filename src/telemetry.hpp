@@ -81,14 +81,14 @@ public:
 
 private:
     struct Client {
-        int fd { -1 };
+        SocketHandle fd { kInvalidSocket };
         std::string pending;
         size_t offset { 0 };
         std::chrono::steady_clock::time_point pendingSince { };
     };
 
     Endpoint endpoint_;
-    int listenFd_ { -1 };
+    LocalStreamListener listener_;
     std::vector<Client> clients_;
 
     void acceptPending();
@@ -103,15 +103,15 @@ public:
     TelemetryClient(const TelemetryClient&) = delete;
     TelemetryClient& operator=(const TelemetryClient&) = delete;
 
-    int fd() const { return fd_; }
-    bool connected() const { return fd_ >= 0; }
+    SocketHandle fd() const { return fd_; }
+    bool connected() const { return validSocket(fd_); }
     bool connectNonBlocking(std::chrono::steady_clock::time_point now);
     std::optional<std::string> pollLatestLine();
     void disconnect();
 
 private:
     Endpoint endpoint_;
-    int fd_ { -1 };
+    SocketHandle fd_ { kInvalidSocket };
     std::string rxBuffer_;
     std::chrono::steady_clock::time_point retryAt_ { };
 };
@@ -132,7 +132,7 @@ public:
 
 private:
     struct Client {
-        int fd { -1 };
+        SocketHandle fd { kInvalidSocket };
         std::string rx;
         std::string tx;
         size_t txOffset { 0 };
@@ -141,7 +141,7 @@ private:
     };
 
     Endpoint endpoint_;
-    int listenFd_ { -1 };
+    LocalStreamListener listener_;
     std::vector<Client> clients_;
 };
 

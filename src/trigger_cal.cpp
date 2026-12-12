@@ -4,7 +4,7 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
-#include <unistd.h>
+#include "platform.hpp"
 
 namespace fs = std::filesystem;
 
@@ -223,14 +223,14 @@ void saveCalibrationPoseTemplate(const CalibrationPoseTemplate& tpl, const fs::p
     root.set("trackers", std::move(trackers));
 
     const auto target = calibrationPosePath(dir);
-    const auto tmp = dir / ("calibration_pose.json." + std::to_string(getpid()) + ".tmp");
+    const auto tmp = dir / ("calibration_pose.json." + std::to_string(currentProcessId()) + ".tmp");
     {
         std::ofstream out(tmp);
         out.exceptions(std::ios::badbit | std::ios::failbit);
         out << dumpJson(root, true) << '\n';
         out.close();
     }
-    fs::rename(tmp, target);
+    atomicReplaceFile(tmp, target);
 }
 
 bool deleteCalibrationPoseTemplate(const fs::path& dir) {

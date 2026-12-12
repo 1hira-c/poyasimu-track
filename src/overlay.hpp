@@ -17,7 +17,7 @@ public:
 private:
     enum class State { Frame, ClearPending, ClearSent };
     Endpoint endpoint;
-    int peer = -1;
+    SocketHandle peer = kInvalidSocket;
     State state = State::Frame;
     std::chrono::steady_clock::time_point retryAt { }, ackBy { };
     void disconnect();

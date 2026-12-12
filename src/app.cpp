@@ -1,6 +1,7 @@
 #include "openxr_runtime.hpp"
 #include "osc.hpp"
 #include "overlay.hpp"
+#include "platform.hpp"
 #include "recovery.hpp"
 #include "telemetry.hpp"
 #include "ui_server.hpp"
@@ -10,7 +11,6 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -19,10 +19,7 @@
 #include <openvr.h>
 #include <sstream>
 #include <stdexcept>
-#include <sys/file.h>
-#include <sys/wait.h>
 #include <thread>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace poya;
@@ -32,6 +29,16 @@ namespace {
 
 volatile std::sig_atomic_t running = 1;
 void stop(int) { running = 0; }
+#ifdef _WIN32
+BOOL WINAPI consoleCtrlHandler(DWORD ctrlType) {
+    if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT
+        || ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_SHUTDOWN_EVENT) {
+        running = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 
 double number(const char* arg, double lo, double hi) {
     size_t end { };
@@ -57,30 +64,6 @@ RuntimeBackend parseBackendArg(std::string_view arg) {
     if (arg == "openvr")
         return RuntimeBackend::OpenVr;
     throw std::invalid_argument("Backend must be auto, openxr, or openvr");
-}
-
-void openUrlInBrowser(const std::string& url) {
-    pid_t pid = fork();
-    if (pid < 0)
-        return;
-    if (pid == 0) {
-        pid_t grandchild = fork();
-        if (grandchild == 0) {
-            int devNull = open("/dev/null", O_RDWR);
-            if (devNull >= 0) {
-                dup2(devNull, STDIN_FILENO);
-                dup2(devNull, STDOUT_FILENO);
-                dup2(devNull, STDERR_FILENO);
-                if (devNull > STDERR_FILENO)
-                    close(devNull);
-            }
-            execlp("xdg-open", "xdg-open", url.c_str(), nullptr);
-            _exit(127);
-        }
-        _exit(0);
-    }
-    int status = 0;
-    (void)waitpid(pid, &status, 0);
 }
 
 Vec col(const vr::HmdMatrix34_t& m, int c) { return { m.m[0][c], m.m[1][c], m.m[2][c] }; }
@@ -127,8 +110,7 @@ public:
         sys_ = vr::VR_Init(&err, vr::VRApplication_Background);
         if (err != vr::VRInitError_None)
             throw std::runtime_error(vr::VR_GetVRInitErrorAsEnglishDescription(err));
-        fd_ = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (fd_ < 0) {
+        if (!client_.open()) {
             vr::VR_Shutdown();
             throw std::runtime_error("Cannot create tracker socket");
         }
@@ -139,8 +121,7 @@ public:
     }
 
     ~OpenVrSession() override {
-        if (fd_ >= 0)
-            close(fd_);
+        client_.close();
         vr::VR_Shutdown();
     }
 
@@ -283,9 +264,7 @@ public:
     }
 
     bool publishOutput(const Frame& f, const Skeleton&, const Settings&) override {
-        return sendto(fd_, &f, sizeof(f), MSG_NOSIGNAL,
-                      reinterpret_cast<const sockaddr*>(&endpoint_.addr), endpoint_.length)
-            == sizeof(f);
+        return client_.sendFrame(endpoint_, f);
     }
 
     const char* connectedMessage() const override { return "SteamVR tracker driver connected\n"; }
@@ -293,7 +272,7 @@ public:
 
 private:
     vr::IVRSystem* sys_ { nullptr };
-    int fd_ { -1 };
+    LocalDatagramClient client_;
     Endpoint endpoint_;
     vr::HmdMatrix34_t origin_ { };
     vr::HmdMatrix34_t pendingOrigin_ { };
@@ -452,18 +431,7 @@ struct UiThreadGuard {
 void run(const RunOptions& opts) {
     Settings settings = loadSettings();
     fs::create_directories(configDir());
-    int lock = open((configDir() / "run.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB))
-        throw std::runtime_error("Cannot take tracker worker lock");
-
-    struct FdCloser {
-        int fd;
-        ~FdCloser() {
-            if (fd >= 0)
-                close(fd);
-        }
-    };
-    FdCloser lockCloser { lock };
+    ProcessLock lock(configDir() / "run.lock");
 
     const RuntimeBackend backendChoice = opts.backendOverride.value_or(settings.runtimeBackend);
     auto session = createTrackerSession(backendChoice, settings);
@@ -1105,9 +1073,14 @@ void printUsage() {
 }
 
 int main(int argc, char** argv) {
+    enableUtf8Console();
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
+#ifdef _WIN32
+    SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+#else
     std::signal(SIGPIPE, SIG_IGN);
+#endif
     try {
         std::string cmd = argc > 1 ? argv[1] : "run";
         if (cmd == "run") {
