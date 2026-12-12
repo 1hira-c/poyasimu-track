@@ -264,6 +264,30 @@ int main() {
                 check(s.sit > 0.90, "deep forward knee-hug stays in seated posture");
             }
             check(maxForwardSlide < .002, "seated forward lean keeps pelvis and feet completely planted");
+            // Flexible spine follows real seated scooting beyond spine reach, while locked stays frozen.
+            {
+                Solver flexScoot({ 1.7, .45, { 0, 0, 0 }, { 0, 0, 1.6 } });
+                Solver lockScoot({ 1.7, .45, { 0, 0, 0 }, { 0, 0, 1.6 } });
+                flexScoot.setFlexibleSpine(true);
+                lockScoot.setFlexibleSpine(false);
+                auto fStart = flexScoot.step(sample(0, 0, .80, 0, true), tick);
+                auto lStart = lockScoot.step(sample(0, 0, .80, 0, true), tick);
+                for (int i = 0; i < 60; ++i) {
+                    fStart = flexScoot.step(sample(0, 0, .80, 0, true), tick);
+                    lStart = lockScoot.step(sample(0, 0, .80, 0, true), tick);
+                }
+                Skeleton fEnd { }, lEnd { };
+                for (int i = 0; i < 90; ++i) {
+                    double t = std::min(1., i / 60.);
+                    Input scoot = sample(0, .42 * t, .80, .52 * t, true);
+                    fEnd = flexScoot.step(scoot, tick);
+                    lEnd = lockScoot.step(scoot, tick);
+                }
+                double flexMove = length(flat(fEnd.nodes[Waist].p - fStart.nodes[Waist].p));
+                double lockMove = length(flat(lEnd.nodes[Waist].p - lStart.nodes[Waist].p));
+                check(flexMove > 0.15 && lockMove < 0.01,
+                      "flexible spine follows seated scooting beyond spine reach while locked stays fixed");
+            }
         }
         std::cout << "Both hand modes passed. Eight simulated hours at 60 Hz, planted contact "
                      "drift < 1 mm. Peak return error across 48 rolls: " << 1000*maxReturn << " mm.\n";

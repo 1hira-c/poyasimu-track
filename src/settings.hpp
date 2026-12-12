@@ -16,6 +16,7 @@ enum class SettingEffect { Live, Recalibrate };
 enum class HandsMode { On, Off, Left, Right };
 enum class TrackMode { Tracking, Standing };
 enum class RollMode { Angle, Shift };
+enum class SpineModel { Flex, Locked };
 enum class CalTriggerMode { TouchOrPull, ShallowPull, TouchOnly };
 enum class CalTriggerHands { Both, Either, Left, Right };
 enum class CalPoseSource { Builtin, Auto, Template };
@@ -26,6 +27,7 @@ struct Settings {
     double seatedEyeHeightM { 0.80 };
     double curl { 0.45 };
     RollMode rollMode { RollMode::Angle };
+    SpineModel spineModel { SpineModel::Flex };
     HandsMode hands { HandsMode::On };
     TrackMode mode { TrackMode::Tracking };
 
@@ -96,6 +98,7 @@ JsonValue schemaToJson();
 std::string handsModeName(HandsMode mode);
 std::string trackModeName(TrackMode mode);
 std::string rollModeName(RollMode mode);
+std::string spineModelName(SpineModel model);
 std::string calTriggerModeName(CalTriggerMode mode);
 std::string calTriggerHandsName(CalTriggerHands hands);
 std::string calPoseSourceName(CalPoseSource source);

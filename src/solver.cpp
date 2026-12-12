@@ -295,13 +295,40 @@ const Skeleton& Solver::step(const Input& in, double elapsed) {
             hipBase = hipBase + left * pull;
         }
     }
-    Vec excess = flat(desired - hipBase);
-    const double slack = (0.16 + 0.08 * sit) * scale;
-    const bool seatedLocked = sitting && !lyingBack
-        && length(flat(in.head - hipBase)) <= 0.85 * scale;
-    if (!seatedLocked && length(excess) > slack)
-        hipBase
-            = hipBase + unit(excess, { }) * (std::min(length(excess) - slack, 0.45 * scale * dt));
+    if (flexibleSpine) {
+        // Minimal-assumption 3D flexible-spine envelope: keep pelvis planted while the head stays
+        // within physical 2-link spine reach, lateral bend, and supine extension; yield smoothly beyond.
+        const Vec rel = flat(in.head - hipBase);
+        const double alongHead = dot(rel, footward);
+        const double latHead = dot(rel, left);
+        const double dy = std::max(0., in.head.y - hipY);
+        const double torsoMax = 0.76 * scale;
+        const double maxHoriz
+            = std::max(0.16 * scale, std::sqrt(std::max(0., torsoMax * torsoMax - dy * dy)));
+        Vec targetHip = hipBase;
+        const double relLen = length(rel);
+        if (relLen > maxHoriz)
+            targetHip = targetHip + unit(rel, { }) * (relLen - maxHoriz);
+        const double maxLat = std::lerp(0.16, 0.26, sit) * scale;
+        const double targetLat = dot(flat(in.head - targetHip), left);
+        if (std::abs(targetLat) > maxLat)
+            targetHip = targetHip + left * std::copysign(std::abs(targetLat) - maxLat, targetLat);
+        if (!sitting) {
+            const double minBehind = 0.51 * scale * (1.0 - sit);
+            const double targetAlong = dot(flat(in.head - targetHip), footward);
+            if (-targetAlong < minBehind)
+                targetHip = targetHip + footward * (targetAlong + minBehind);
+        }
+        hipBase = limitStep(hipBase, targetHip, 0.45 * scale * dt);
+    } else {
+        Vec excess = flat(desired - hipBase);
+        const double slack = (0.16 + 0.08 * sit) * scale;
+        const bool seatedLocked = sitting && !lyingBack
+            && length(flat(in.head - hipBase)) <= 0.85 * scale;
+        if (!seatedLocked && length(excess) > slack)
+            hipBase = hipBase
+                + unit(excess, { }) * (std::min(length(excess) - slack, 0.45 * scale * dt));
+    }
     hipBase = limitStep(previousHipBase, hipBase, 0.45 * scale * dt);
     Vec hip = hipBase;
     hip.y = hipY;
@@ -324,7 +351,9 @@ const Skeleton& Solver::step(const Input& in, double elapsed) {
     Vec chest = middle(in.head, hip, 0.26 * scale, 0.44 * scale, chestVentral * (-1));
     chest.y = std::max(chest.y, floor + 0.12 * scale);
     body.nodes[Head] = { in.head, orientation(cross(in.headRight, in.forward), in.forward) };
-    body.nodes[Chest] = { chest, orientation(in.head - hip, chestVentral) };
+    body.nodes[Chest] = { chest,
+                          orientation(flexibleSpine ? (in.head - chest) : (in.head - hip),
+                                      chestVentral) };
     body.nodes[Waist] = { hip, orientation(chest - hip, waistVentral) };
 
     for (int leg = 0; leg < 2; ++leg) {

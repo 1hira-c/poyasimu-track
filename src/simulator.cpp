@@ -112,6 +112,36 @@ SamplePose evaluateScenario(std::string_view id, double t) {
         p.handShiftX = -0.08 * w;
         return p;
     }
+    if (id == "seated_flex_compare") {
+        // Sit up -> deep forward knee-hug -> sit tall -> scoot sideways & forward -> lie back down.
+        if (t < 3.0) {
+            double w = smoothstep((t - 0.5) / 1.8);
+            double pitch = w * 1.45;
+            p.y = 0.14 + 0.67 * std::sin(pitch);
+            p.z = 0.67 * (1.0 - std::cos(pitch));
+            p.pitchDeg = 75.0 * w;
+        } else if (t < 7.5) {
+            double w = rampWindow(t, 3.2, 4.4, 5.8, 7.2);
+            double lean = w * 1.10;
+            p.y = 0.135 + 0.665 * std::cos(lean);
+            p.z = 0.60 + 0.665 * std::sin(lean);
+            p.pitchDeg = 75.0 + 35.0 * w;
+        } else if (t < 12.5) {
+            double sx = rampWindow(t, 7.8, 8.8, 9.6, 10.4);
+            double sz = rampWindow(t, 10.4, 11.2, 11.8, 12.4);
+            p.x = 0.42 * sx;
+            p.y = 0.80;
+            p.z = 0.60 + 0.52 * sz;
+            p.pitchDeg = 75.0;
+        } else {
+            double w = 1.0 - smoothstep((t - 12.8) / 2.2);
+            double pitch = w * 1.45;
+            p.y = 0.14 + 0.67 * std::sin(pitch);
+            p.z = 0.60 * (1.0 - std::cos(pitch));
+            p.pitchDeg = 75.0 * w;
+        }
+        return p;
+    }
     if (id == "long_sitting") {
         if (t < 5.5) {
             double w = rampWindow(t, 1.0, 2.5, 5.5, 5.5);
@@ -214,6 +244,8 @@ const std::vector<ScenarioInfo>& simulatorScenarios() {
           "右へ寝返りして保持した後、仰向けに戻る挙動を確認" },
         { "long_sitting", "長座・ヒステリシス", 12.0,
           "長座(0.80m)→中間高さ(0.38m維持)→再び横になる遷移を確認" },
+        { "seated_flex_compare", "座位前屈・ずり移動 (背骨比較)", 16.0,
+          "起き上がり→深い前屈(膝抱え)→横/前へのずり移動→仰向け復帰（spine_model flex/locked 比較用）" },
         { "tracking_loss", "追跡喪失と復帰補間", 8.0,
           "寝返り中に1.2秒追跡喪失し、反対側姿勢へ0.65秒かけて滑らか復帰" },
         { "trigger_calibration", "トリガー式FBT較正", 10.0,
@@ -227,6 +259,7 @@ Simulator::Simulator(const Settings& initialSettings)
     , bed_(makeReferenceBed(initialSettings))
     , solver_(bed_) {
     solver_.setRollFollowAngle(settings_.rollMode == RollMode::Angle);
+    solver_.setFlexibleSpine(settings_.spineModel == SpineModel::Flex);
     advanceFrame(kSimTick, settings_, false);
 }
 
@@ -235,6 +268,7 @@ void Simulator::resetSimulation(const Settings& s) {
     bed_ = makeReferenceBed(s);
     solver_ = Solver(bed_);
     solver_.setRollFollowAngle(s.rollMode == RollMode::Angle);
+    solver_.setFlexibleSpine(s.spineModel == SpineModel::Flex);
     recovery_ = Recovery { };
     last_ = Frame { };
     haveLast_ = false;
@@ -266,6 +300,7 @@ void Simulator::syncSettings(const Settings& s) {
     bed_.curl = s.curl;
     solver_.setCurl(s.curl);
     solver_.setRollFollowAngle(s.rollMode == RollMode::Angle);
+    solver_.setFlexibleSpine(s.spineModel == SpineModel::Flex);
     if (modeChanged) {
         wasLost_ = true;
         ++overlayReference_;

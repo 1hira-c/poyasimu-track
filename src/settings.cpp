@@ -70,6 +70,14 @@ RollMode parseRollMode(std::string_view s) {
     throw std::invalid_argument("Invalid roll_mode: " + std::string(s));
 }
 
+SpineModel parseSpineModel(std::string_view s) {
+    if (s == "flex")
+        return SpineModel::Flex;
+    if (s == "locked")
+        return SpineModel::Locked;
+    throw std::invalid_argument("Invalid spine_model: " + std::string(s));
+}
+
 CalTriggerMode parseCalTriggerMode(std::string_view s) {
     if (s == "touch_or_pull")
         return CalTriggerMode::TouchOrPull;
@@ -261,6 +269,22 @@ const std::vector<SettingSpec>& settingSpecs() {
             JsonValue("angle"),
             [](const Settings& s) { return JsonValue(rollModeName(s.rollMode)); },
             [](Settings& s, const JsonValue& v) { s.rollMode = parseRollMode(v.asString()); },
+        },
+        {
+            "spine_model",
+            "姿勢",
+            "背骨・座位追従モデル",
+            "flex は2リンク背骨の到達範囲内なら腰・足を保ちつつ、範囲を超えた体幹移動には自然に追従します。locked は座位中の腰・足位置を強く固定します（比較用）。",
+            SettingType::Enum,
+            SettingEffect::Live,
+            0,
+            0,
+            1,
+            "",
+            { { "flex", "背骨追従 (flex)" }, { "locked", "座位固定 (locked)" } },
+            JsonValue("flex"),
+            [](const Settings& s) { return JsonValue(spineModelName(s.spineModel)); },
+            [](Settings& s, const JsonValue& v) { s.spineModel = parseSpineModel(v.asString()); },
         },
         {
             "hands",
@@ -788,6 +812,14 @@ std::string rollModeName(RollMode mode) {
     case RollMode::Shift: return "shift";
     }
     return "angle";
+}
+
+std::string spineModelName(SpineModel model) {
+    switch (model) {
+    case SpineModel::Flex: return "flex";
+    case SpineModel::Locked: return "locked";
+    }
+    return "flex";
 }
 
 std::string calTriggerModeName(CalTriggerMode mode) {

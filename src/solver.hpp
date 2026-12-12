@@ -117,6 +117,8 @@ public:
     }
     void setRollFollowAngle(bool enabled) { rollFollowAngle = enabled; }
     bool rollFollowsAngle() const { return rollFollowAngle; }
+    void setFlexibleSpine(bool enabled) { flexibleSpine = enabled; }
+    bool flexibleSpineEnabled() const { return flexibleSpine; }
     // Start new evidence windows after a lost sample, keeping all contact points.
     void interrupt();
     // Follow a playspace translation/yaw offset (e.g. WayVR space drag) without resetting alignment.
@@ -127,7 +129,7 @@ private:
     Vec footward, left, hipBase { };
     double scale, anchorX { }, evidence { }, kneeRoll { }, ankleRoll { }, seatedYaw { }, rollVel { };
     int side { }, candidate { };
-    bool started { }, sitting { }, resetEvidence { }, rollFollowAngle { };
+    bool started { }, sitting { }, resetEvidence { }, rollFollowAngle { }, flexibleSpine { true };
     std::array<std::optional<Vec>, 2> handAnchors { };
     Skeleton body { };
     SolverDiagnostics diag { };

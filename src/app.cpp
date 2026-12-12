@@ -551,6 +551,7 @@ void run(const RunOptions& opts) {
                 if (solver) {
                     solver->setCurl(settings.curl);
                     solver->setRollFollowAngle(settings.rollMode == RollMode::Angle);
+                    solver->setFlexibleSpine(settings.spineModel == SpineModel::Flex);
                 }
             } catch (const std::exception& e) {
                 if (!warnedSettings) {
@@ -608,6 +609,7 @@ void run(const RunOptions& opts) {
                 return;
             solver.emplace(*pendingBed);
             solver->setRollFollowAngle(settings.rollMode == RollMode::Angle);
+            solver->setFlexibleSpine(settings.spineModel == SpineModel::Flex);
             pendingBed.reset();
             if (upright) {
                 settings.mode = TrackMode::Tracking;
