@@ -1,7 +1,7 @@
 # ぽやしみゅとらっく (poyasimu-track)
 
 > [!NOTE]
-> **ベータ開発段階（Beta）** です。仕様や設定項目は今後変更される可能性があります。Windows をメインターゲットとしていますが、開発環境の都合上、現在は Linux 向け実装を先行して進めています。
+> **ベータ開発段階（Beta）** です。仕様や設定項目は今後変更される可能性があります。Windows（SteamVR）および Linux（SteamVR / Monado / WiVRn）に対応しています。
 
 HMD と左右コントローラーから V 睡用の姿勢を 60 Hz で推定し、腰・左膝・右膝・左足・右足の 5 台の仮想トラッカーを出力するツールです（アバターの改変は不要）。現在は **Monado / WiVRn（OpenXR 入力 + VRChat OSC 出力）** および **SteamVR（OpenVR 仮想ドライバー）** に対応しています。
 
@@ -32,7 +32,17 @@ Monado / WiVRn 環境では SteamVR ドライバー登録は不要です。`poya
 
 ## SteamVR での初回の登録
 
-このワークスペースには実行用の一式が `build/install` にあります。以下はとらっくのプロジェクトルートで実行します。SteamVRの `vrpathreg show` に同じ場所の `poyasimu` があれば登録済みです。
+このワークスペースには実行用の一式が `build/install` にあります。以下はとらっくのプロジェクトルートで実行します。SteamVRの `vrpathreg` の `show` に同じ場所の `poyasimu` があれば登録済みです。
+
+**Windows (PowerShell)**:
+
+```powershell
+$track = "$PWD\build\install\bin\poyasimu-track.exe"
+$driver = "$PWD\build\install\share\poyasimu-track\steamvr"
+& "C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64\vrpathreg.exe" adddriver $driver
+```
+
+**Linux**:
 
 ```sh
 track="$PWD/build/install/bin/poyasimu-track"
@@ -116,7 +126,7 @@ HMDを被らずにブラウザ上で3Dスケルトン・3面図、Solver内部�
 
 ### 設定の管理と項目の追加
 
-設定は `$XDG_CONFIG_HOME/poyasimu-track/settings.json`（既定 `~/.config/poyasimu-track/settings.json`）に統合保存されます（`settings.json` が無い場合は従来の `body`・`bed`・`curl`・`hands`・`mode` ファイルから自動で引き継ぎます）。
+設定は Windows では `%APPDATA%\poyasimu-track\settings.json`、Linux では `$XDG_CONFIG_HOME/poyasimu-track/settings.json`（既定 `~/.config/poyasimu-track/settings.json`）に統合保存されます（`settings.json` が無い場合は従来の `body`・`bed`・`curl`・`hands`・`mode` ファイルから自動で引き継ぎます）。`POYASIMU_CONFIG_DIR` で保存先を上書きできます。
 
 ```sh
 "$track" settings
@@ -143,7 +153,18 @@ HMDを被らずにブラウザ上で3Dスケルトン・3面図、Solver内部�
 
 ## ソースからビルドする
 
-OpenVR SDKの `headers/openvr.h`、`headers/openvr_driver.h`、`lib/linux64/libopenvr_api.so` を使います。SDKはビルド時に指定でき、Linkと別の場所に置けます。
+OpenVR SDKの `headers/openvr.h`、`headers/openvr_driver.h` と、Windows では `lib/win64/openvr_api.lib`・`bin/win64/openvr_api.dll`、Linux では `lib/linux64/libopenvr_api.so` を使います。SDKはビルド時に `-DOPENVR_SDK=...` で指定でき、Linkと別の場所に置けます。
+
+**Windows (Visual Studio 2022 + CMake / PowerShell)**:
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DOPENVR_SDK="C:/path/to/openvr"
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+cmake --install build --config Release --prefix "$PWD\build\install"
+```
+
+**Linux**:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENVR_SDK=/path/to/openvr
